@@ -2,7 +2,7 @@
 const vs = acquireVsCodeApi();
 const log = document.getElementById("log"), bottom = document.getElementById("bottom");
 const CLIENTS = { app: "App", vscode: "VS Code", telegram: "Telegram", feishu: "飞书", schedule: "定时任务" };
-document.body.insertAdjacentHTML("afterbegin", `<div id="bar"><span id="convTitle"></span><button id="historyBtn" title="全部会话">历史</button><button id="newBtn" title="新对话">新对话</button></div>
+document.body.insertAdjacentHTML("afterbegin", `<div id="bar"><span id="convTitle"></span><button id="toRoomBtn" title="把这个对话转成协作室：现在的 AI 带着全部记忆继续，再拉其他 AI 进来；原对话不受影响" hidden>转入协作室</button><button id="roomBtn" title="多个 AI 一起讨论、分工的协作室">协作室</button><button id="historyBtn" title="全部会话">历史</button><button id="newBtn" title="新对话">新对话</button></div>
   <div id="history" hidden><input id="historySearch" placeholder="搜索标题"><div id="historyList"></div></div>`);
 bottom.innerHTML = `<div id="menu" hidden></div><div id="chips"></div>
   <textarea id="input" placeholder="给 Carnot 发消息。/ 命令和 skill，@ 引用文件，可粘贴图片。Enter 发送，Shift+Enter 换行"></textarea>
@@ -408,6 +408,7 @@ function drawConv(conv) {
   const t = $("convTitle");
   t.textContent = conv ? `${conv.client && conv.client !== "vscode" ? (CLIENTS[conv.client] || conv.client) + " · " : ""}${conv.title || ""}` : "";
   t.title = t.textContent;
+  $("toRoomBtn").hidden = !conv;
 }
 
 // ---------- every conversation, from the app, the bots and here ----------
@@ -439,6 +440,8 @@ $("historyBtn").onclick = () => {
   if (!$("history").hidden) { $("history").hidden = true; log.hidden = false; return; }
   vs.postMessage({ type: "history" });
 };
+$("roomBtn").onclick = () => vs.postMessage({ type: "openRoom" });
+$("toRoomBtn").onclick = () => vs.postMessage({ type: "toRoom" });
 $("newBtn").onclick = () => { $("history").hidden = true; log.hidden = false; vs.postMessage({ type: "newChat" }); };
 
 const EFFORT_NAMES = { low: "低", medium: "中", high: "高", xhigh: "超高", max: "最高" };

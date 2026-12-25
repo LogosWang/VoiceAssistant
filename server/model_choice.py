@@ -184,7 +184,16 @@ def _nearest(effort, allowed):
 
 def _probe_efforts(pid, model):
     """Which levels this model refuses. A refusal costs nothing and comes before any thinking. Once per
-    model; if the vendor can't answer now (busy, no quota) it is asked again next time."""
+    model; if the vendor can't answer now (busy, no quota) it is asked again next time. A model the
+    account may not use (403: the vendor lists models the plan doesn't include) is left out of the list,
+    and asked about again next time in case the plan changes; asking first, since it can pass the
+    effort check and fail only here."""
+    code, _ = providers.vendor_request(providers.base_url(pid) + "/v1/messages", providers.get_key(pid), {
+        "model": model, "max_tokens": 1, "messages": [{"role": "user", "content": "hi"}]})
+    if code == 403:
+        return {"mapped": {}, "probed": False, "denied": True}
+    if code != 200:
+        return {"mapped": {}, "probed": False}
     mapped = {}
     for effort in ("medium", "xhigh"):
         code, body = providers.vendor_request(providers.base_url(pid) + "/v1/messages", providers.get_key(pid), {
@@ -197,22 +206,25 @@ def _probe_efforts(pid, model):
                 mapped[effort] = _nearest(effort, allowed)
         elif code != 200:
             return {"mapped": {}, "probed": False}
-    return {"mapped": mapped, "probed": True}
+    return {"mapped": mapped, "probed": True, "access": True}
 
 
 def _ask_compatible(pid):
     """Reached through Claude Code, which passes them the effort. All five levels are offered; a level a
     model refuses (GLM 5.3 takes only low, high and max) goes out as the nearest it takes."""
     p = providers.PROVIDERS[pid]
+    if p.get("local"):
+        return _ask_local(pid)
     code, body = providers.vendor_request(providers.base_url(pid) + "/v1/models", providers.get_key(pid))
     if code != 200:
         return [], None
     items = [{**_item(m["id"], m.get("display_name"), EFFORTS), "default_effort": "high"}  # what Claude Code sends for a model it doesn't know
              for m in json.loads(body).get("data", []) if m.get("id")]
-    known = {i["id"]: i for i in (_load(CATALOG).get(pid) or {}).get("models", []) if i.get("probed")}
+    known = {i["id"]: i for i in (_load(CATALOG).get(pid) or {}).get("models", []) if i.get("access")}
     with ThreadPoolExecutor(6) as pool:
-        for item, tested in zip(items, pool.map(lambda i: known.get(i["id"]) or _probe_efforts(pid, i["id"]), items)):
-            item.update(mapped=tested.get("mapped", {}), probed=tested.get("probed", False))
+        tests = list(pool.map(lambda i: known.get(i["id"]) or _probe_efforts(pid, i["id"]), items))
+    items = [{**i, "mapped": t.get("mapped", {}), "probed": t.get("probed", False), "access": t.get("access", False)}
+             for i, t in zip(items, tests) if not t.get("denied")]
     best, top = None, ()
     for i in items:          # these vendors don't say which is current: the highest version in the family
         m = re.fullmatch(p.get("newest", "$^"), i["id"])
@@ -222,11 +234,21 @@ def _ask_compatible(pid):
     return items, best or next((i["id"] for i in items if i["id"] == p["model"]), items[0]["id"] if items else None)
 
 
+def _ask_local(pid):
+    """What Ollama has pulled, most recently pulled first. Nothing is probed: asking a local model anything
+    loads it into memory. No effort levels: Ollama turns thinking on or off, it has no levels."""
+    found = providers.local_models(pid)
+    if not found:
+        return [], None
+    items = [{**_item(m), "default_effort": None, "mapped": {}, "probed": False} for m in found]
+    return items, items[0]["id"]
+
+
 def _usable(pid):
     p = providers.PROVIDERS[pid]
     if not shutil.which(p["cli"]):
         return False
-    return bool(providers.get_key(pid)) or p["login"]
+    return bool(providers.get_key(pid)) or p["login"] or (p.get("local") and providers.local_models(pid) is not None)
 
 
 def refresh(pid):
@@ -241,7 +263,7 @@ def refresh(pid):
     changed = []
     def store(data):
         old = data.get(pid) or {}
-        if items:
+        if items or providers.PROVIDERS[pid].get("local"):   # a local list may really be empty now
             changed.append(old.get("models") != items or old.get("default") != default)
             data[pid] = {"models": items, "default": default, "fetched": now}
         else:           # try again in a while, not on every look
@@ -256,7 +278,9 @@ def refresh_stale(only=None):
     for pid in providers.PROVIDERS:
         if only and pid != only:
             continue
-        if time.time() - (catalog.get(pid) or {}).get("fetched", 0) > MAX_AGE and _usable(pid):
+        # a local list costs nothing to ask for, and a model just pulled should show up now
+        age = 0 if providers.PROVIDERS[pid].get("local") else MAX_AGE
+        if time.time() - (catalog.get(pid) or {}).get("fetched", 0) > age and _usable(pid):
             changed = refresh(pid) or changed
     return changed
 

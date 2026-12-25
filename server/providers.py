@@ -3,7 +3,8 @@
 Claude, ChatGPT and Gemini run through their own official CLI, signed in with a subscription or an
 API key. ZCode (GLM Coding Plan), DeepSeek and Doubao (Ark Coding Plan) take an API key and run
 through Claude Code against their Anthropic-compatible endpoints, so tools keep working.
-Keys live in the macOS keychain, never in a file, and reach the CLI only through its environment.
+Local models run in Ollama on this Mac, also through Claude Code, against Ollama's Anthropic-compatible
+endpoint; they need no key. Keys live in the macOS keychain, never in a file, and reach the CLI only through its environment.
 """
 import contextlib
 import json
@@ -43,7 +44,22 @@ PROVIDERS = {
     "doubao": {"name": "豆包", "engine": "claude", "cli": "claude", "login": False, "package": CLAUDE_CODE, "key_env": "ANTHROPIC_AUTH_TOKEN",
                "base_url": "https://ark.cn-beijing.volces.com/api/coding", "model": "ark-code-latest",
                "key_url": "https://console.volcengine.com/ark"},
+    "ollama": {"name": "本地 Ollama", "engine": "claude", "cli": "claude", "login": False, "package": CLAUDE_CODE, "key_env": "ANTHROPIC_AUTH_TOKEN",
+               "base_url": "http://127.0.0.1:11434", "model": "", "local": True,
+               "key_url": "https://ollama.com/search?c=tools"},
 }
+# Claude Code under 64k tokens of context loses its own instructions; see ollama_setup.py
+LOCAL_MIN_CONTEXT = 65536
+
+
+def local_models(pid="ollama"):
+    """The models Ollama has, or None if it isn't running."""
+    try:
+        r = subprocess.run(["/usr/bin/curl", "-sS", "--max-time", "3", PROVIDERS[pid]["base_url"] + "/api/tags"],
+                           capture_output=True, text=True, timeout=6)
+        return [m["name"] for m in json.loads(r.stdout).get("models", [])] if r.returncode == 0 else None
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        return None
 
 
 def vendor_request(url, key, data=None):
@@ -189,13 +205,20 @@ def del_key(pid):
     subprocess.run(["security", "delete-generic-password", "-s", KEYCHAIN, "-a", pid], capture_output=True)
 
 
-def env(pid):
+def env(pid, model=None):
     """What the CLI's environment needs for this provider; None values must be removed."""
     p = PROVIDERS[pid]
     out = {}
     if p["engine"] == "claude":  # a key left in the shell must not send this to the wrong service
         out = {"ANTHROPIC_API_KEY": None, "ANTHROPIC_AUTH_TOKEN": None, "ANTHROPIC_BASE_URL": None}
-    key = get_key(pid)
+    key = "ollama" if p.get("local") else get_key(pid)   # Ollama takes any token
+    if p.get("local"):
+        # Claude Code asks for its own small and large models by name for some work; here they're all the one picked
+        import model_choice
+        model = model or model_choice.resolve(pid)[0]
+        if model:
+            out.update(ANTHROPIC_DEFAULT_HAIKU_MODEL=model, ANTHROPIC_DEFAULT_SONNET_MODEL=model,
+                       ANTHROPIC_DEFAULT_OPUS_MODEL=model, CLAUDE_CODE_SUBAGENT_MODEL=model)
     if key:
         out[p["key_env"]] = key
         if pid == "chatgpt":
@@ -242,9 +265,9 @@ def _gemini_signed_in():
     return True
 
 
-def apply_env(pid):
+def apply_env(pid, model=None):
     e = dict(os.environ)
-    for k, v in env(pid).items():
+    for k, v in env(pid, model).items():
         if v is None:
             e.pop(k, None)
         else:
@@ -284,10 +307,15 @@ def statuses():
     items = []
     for pid, p in PROVIDERS.items():
         installed = bool(shutil.which(p["cli"]))
-        has_key = bool(get_key(pid))
+        local = None
+        if p.get("local"):
+            found = local_models(pid)
+            local = {"running": found is not None, "models": len(found or [])}
+        has_key = bool(get_key(pid)) if not local else False
         signed_in = installed and p["login"] and logged_in(pid)
-        items.append({"id": pid, "name": p["name"], "installed": installed, "login": p["login"],
-                      "signed_in": signed_in, "has_key": has_key, "ready": installed and (has_key or signed_in),
+        items.append({"id": pid, "name": p["name"], "installed": installed, "login": p["login"], "local": local,
+                      "signed_in": signed_in, "has_key": has_key,
+                      "ready": installed and (has_key or signed_in or bool(local and local["models"])),
                       "key_url": (os.path.exists(MIRROR_FILE) and p.get("key_url_china")) or p["key_url"],
                       "endpoint": endpoint_label(pid), "package": p.get("package", ""),
                       "needs": "Claude Code" if p["cli"] == "claude" else p["cli"].capitalize()})

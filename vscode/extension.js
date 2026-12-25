@@ -6,6 +6,7 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const crypto = require("crypto");
+const remote = require("./remote");
 
 const MODES = ["plan", "manual", "acceptEdits", "auto", "bypassPermissions"];
 const DIFF_SCHEME = "carnot-diff";
@@ -56,12 +57,12 @@ function closePreviews() {
 }
 
 /** Runs carnot_agent.py, calling onEvent for each JSON line. Resolves with the exit code. */
-function agent(args, { input = "", keepOpen = false, onEvent = () => {}, onSpawn = () => {} } = {}) {
+function agent(args, { input = "", keepOpen = false, onEvent = () => {}, onSpawn = () => {}, env = null } = {}) {
   return new Promise((resolve, reject) => {
     const dir = serverDir();
     const python = path.join(dir, ".venv", "bin", "python");
     if (!dir || !fs.existsSync(python)) return reject(new Error("找不到 Carnot 的服务目录，请在设置里填写 carnot.serverDir"));
-    const child = cp.spawn(python, [path.join(dir, "carnot_agent.py"), ...args], { cwd: dir, env: process.env });
+    const child = cp.spawn(python, [path.join(dir, "carnot_agent.py"), ...args], { cwd: dir, env: env ? { ...process.env, ...env } : process.env });
     onSpawn(child);
     let buf = "", err = "";
     child.stdout.setEncoding("utf8");  // a character can fall across two chunks
@@ -150,6 +151,18 @@ class Chat {
     if (m.type === "setModel") return this.showModels(await agentResult(["model-set", m.provider, m.model || "", m.effort || ""]));
     if (m.type === "attach") return this.pick();
     if (m.type === "connections") return this.connections();
+    if (m.type === "openRoom") return theRoom && theRoom.open();
+    if (m.type === "toRoom") return this.toRoom();
+  }
+
+  /** This conversation goes on in a room, with its AI as the first member. */
+  async toRoom() {
+    if (!this.conv || !theRoom) return;
+    if (this.child) return vscode.window.showWarningMessage("这一轮还没结束，等它说完再转入协作室。");
+    const pid = this.provider || (await agentResult(["status"])).current;
+    const r = await agentResult(["room-import", "--conversation", this.conv.id, "--provider", pid, "--cwd", this.workdir()]);
+    if (!r || r.type !== "room") return vscode.window.showErrorMessage("转入协作室失败：" + ((r && r.text) || ""));
+    await theRoom.show(r.room.id);
   }
 
   async refresh() {
@@ -191,8 +204,16 @@ class Chat {
     this.post({ type: "permission", mode });
   }
 
+  /** Where the CLI runs. For a project on another machine that's a folder of its own on this Mac;
+   * the project is reached through remote.js. */
   workdir() {
+    if (remote.active()) return remote.localWorkdir();
     return this.folder || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || os.homedir();
+  }
+
+  /** The project folder on the remote machine, or null in a local window. */
+  remoteFolder() {
+    return remote.active() ? this.folder || remote.rootUri().path : null;
   }
 
   // ---------- questions from the AI, answered here ----------
@@ -269,16 +290,17 @@ class Chat {
   async mention(q) {
     const seen = new Set(), items = [];
     const add = uri => {
-      if (uri.scheme !== "file" || seen.has(uri.fsPath)) return;
-      seen.add(uri.fsPath);
-      items.push({ path: uri.fsPath, label: vscode.workspace.asRelativePath(uri, false) });
+      const ok = uri.scheme === "file" || (remote.active() && uri.scheme === "vscode-remote");
+      if (!ok || seen.has(uri.path)) return;
+      seen.add(uri.path);
+      items.push({ path: uri.scheme === "file" ? uri.fsPath : uri.path, label: vscode.workspace.asRelativePath(uri, false) });
     };
     const clean = q.replace(/[{}[\]*?]/g, "");
     for (const t of vscode.window.tabGroups.all.flatMap(g => g.tabs)) {
       const uri = t.input && t.input.uri;
       if (uri && (!clean || uri.fsPath.toLowerCase().includes(clean.toLowerCase()))) add(uri);
     }
-    const base = new vscode.RelativePattern(this.workdir(), clean ? `**/*${clean}*` : "**/*");
+    const base = new vscode.RelativePattern(remote.active() ? remote.uriFor(this.remoteFolder()) : this.workdir(), clean ? `**/*${clean}*` : "**/*");
     (await vscode.workspace.findFiles(base, SKIP_FILES, 30)).forEach(add);
     this.post({ type: "mentions", q, items: items.slice(0, 30) });
   }
@@ -299,7 +321,9 @@ class Chat {
   }
 
   dropped(uris) {
-    const paths = uris.map(u => { try { return vscode.Uri.parse(u).fsPath; } catch { return null; } }).filter(p => p && fs.existsSync(p));
+    const paths = uris.map(u => { try { return vscode.Uri.parse(u); } catch { return null; } }).filter(Boolean)
+      .map(u => u.scheme === "vscode-remote" && remote.active() ? u.path : u.fsPath)
+      .filter(p => remote.active() ? !!p : fs.existsSync(p));
     if (paths.length) this.post({ type: "attached", paths });
   }
 
@@ -310,20 +334,25 @@ class Chat {
 
   fileLabel() {
     const e = vscode.window.activeTextEditor;
-    return e && e.document.uri.scheme === "file" ? path.basename(e.document.uri.fsPath) : "";
+    return e && this.ownFile(e.document.uri) ? path.basename(e.document.uri.path) : "";
   }
 
   fileNote() {
     const e = vscode.window.activeTextEditor;
-    if (!e || e.document.uri.scheme !== "file") return "";
+    if (!e || !this.ownFile(e.document.uri)) return "";
     const s = e.selection;
     const lines = s.isEmpty ? "" : `，选中第 ${s.start.line + 1}-${s.end.line + 1} 行`;
-    return `\n\n[当前文件：${e.document.uri.fsPath}${lines}]`;
+    const u = e.document.uri;
+    return u.scheme === "file" ? `\n\n[当前文件：${u.fsPath}${lines}]` : `\n\n[当前文件（在远程主机上）：${u.path}${lines}]`;
+  }
+
+  ownFile(uri) {
+    return uri.scheme === "file" || (remote.active() && uri.scheme === "vscode-remote");
   }
 
   async pick() {
     const picked = await vscode.window.showOpenDialog({ canSelectFiles: true, canSelectFolders: true, canSelectMany: true, title: "附加文件或文件夹" });
-    if (picked) this.post({ type: "attached", paths: picked.map(u => u.fsPath) });
+    if (picked) this.post({ type: "attached", paths: picked.map(u => u.scheme === "vscode-remote" ? u.path : u.fsPath) });
   }
 
   // ---------- conversations, shared with the app and the bots ----------
@@ -383,6 +412,10 @@ class Chat {
     let prompt = text || "请看附件。";
     const dirs = [];
     for (const p of paths) {
+      if (!fs.existsSync(p)) {   // on the remote machine
+        prompt += `\n\n[附件（在远程主机上）：${p}]`;
+        continue;
+      }
       const isDir = fs.statSync(p).isDirectory();
       prompt += `\n\n[附件${isDir ? "文件夹" : "文件"}：${p}]`;
       const d = isDir ? p : path.dirname(p);
@@ -424,6 +457,7 @@ class Chat {
     await agent(args, {
       input: JSON.stringify({ text: prompt, shown }) + "\n",
       keepOpen: true,
+      env: remote.env(this.remoteFolder()),
       onSpawn: c => { this.child = c; },
       onEvent: e => {
         if (e.type === "text") {
@@ -459,8 +493,10 @@ class Chat {
   }
 
   async openFile(file, line) {
-    const full = path.isAbsolute(file) ? file : path.join(this.folder || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || os.homedir(), file);
-    const doc = await vscode.window.showTextDocument(vscode.Uri.file(full), { preview: true, viewColumn: vscode.ViewColumn.One });
+    let uri;
+    if (remote.active() && !(path.isAbsolute(file) && fs.existsSync(file))) uri = remote.uriFor(file, this.remoteFolder());
+    else uri = vscode.Uri.file(path.isAbsolute(file) ? file : path.join(this.folder || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || os.homedir(), file));
+    const doc = await vscode.window.showTextDocument(uri, { preview: true, viewColumn: vscode.ViewColumn.One });
     if (line) {
       const at = new vscode.Position(Math.max(0, line - 1), 0);
       doc.selection = new vscode.Selection(at, at);
@@ -508,7 +544,8 @@ class Chat {
     const status = await agentResult(["status"]);
     const picked = await vscode.window.showQuickPick(status.items.map(p => ({
       label: p.name,
-      description: !p.installed ? `需要先安装 ${p.needs}` : p.has_key ? "已连接（API Key）" : p.signed_in ? "已连接（订阅登录）" : "未连接",
+      description: !p.installed ? `需要先安装 ${p.needs}` : p.local ? (!p.local.running ? "Ollama 没有运行" : p.local.models ? `可用（${p.local.models} 个模型）` : "Ollama 里还没有模型")
+        : p.has_key ? "已连接（API Key）" : p.signed_in ? "已连接（订阅登录）" : "未连接",
       p,
     })), { placeHolder: "选择要设置的 AI" });
     if (!picked) return;
@@ -516,9 +553,12 @@ class Chat {
     if (!p.installed) actions.push({ label: `安装 ${p.needs}`, id: "install" });
     if (p.installed && p.login) actions.push({ label: p.signed_in ? "重新登录" : "登录订阅", id: "login" });
     if (p.signed_in) actions.push({ label: "退出登录", id: "logout" });
-    actions.push({ label: p.has_key ? "更新 API Key" : "填写 API Key", id: "key" });
-    if (p.has_key) actions.push({ label: "删除 API Key", id: "delkey" });
-    actions.push({ label: "获取 API Key（打开网页）", id: "url" });
+    if (p.local) actions.push({ label: "找支持工具调用的模型（打开网页）", id: "url" });
+    else {
+      actions.push({ label: p.has_key ? "更新 API Key" : "填写 API Key", id: "key" });
+      if (p.has_key) actions.push({ label: "删除 API Key", id: "delkey" });
+      actions.push({ label: "获取 API Key（打开网页）", id: "url" });
+    }
     const a = await vscode.window.showQuickPick(actions, { placeHolder: p.name });
     if (!a) return;
     if (a.id === "use") await this.handle({ type: "provider", id: p.id });
@@ -545,9 +585,179 @@ class Chat {
   }
 }
 
+/** The collaboration room: several AIs, any providers, on one topic. One page in an editor tab;
+ * the discussion itself runs in carnot_agent.py room-run, which room.py drives. */
+let theRoom = null;
+
+class Room {
+  constructor(context) {
+    this.context = context;
+    this.panel = null;
+    this.host = null;
+    this.child = null;
+    this.room = null;    // the open room, as room.json has it
+    this.folder = null;
+  }
+
+  open() {
+    if (this.panel) return this.panel.reveal();
+    this.folder = currentFolder();
+    const media = vscode.Uri.joinPath(this.context.extensionUri, "media");
+    const panel = vscode.window.createWebviewPanel("carnot.room", "Carnot 协作室", vscode.ViewColumn.Active,
+      { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [media] });
+    panel.iconPath = vscode.Uri.joinPath(media, "editor-icon.svg");
+    const nonce = crypto.randomBytes(16).toString("hex");
+    const base = panel.webview.asWebviewUri(vscode.Uri.joinPath(media, "chat.css"));   // tool cards, diffs, questions
+    const css = panel.webview.asWebviewUri(vscode.Uri.joinPath(media, "room.css"));
+    const js = panel.webview.asWebviewUri(vscode.Uri.joinPath(media, "room.js"));
+    panel.webview.html = `<!doctype html><html lang="zh"><head><meta charset="utf-8">
+      <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${panel.webview.cspSource}; script-src 'nonce-${nonce}'; img-src ${panel.webview.cspSource} https: data:;">
+      <link rel="stylesheet" href="${base}"><link rel="stylesheet" href="${css}"></head><body><div id="app"></div>
+      <script nonce="${nonce}" src="${js}"></script></body></html>`;
+    panel.webview.onDidReceiveMessage(m => this.handle(m).catch(e => this.post({ type: "error", text: e.message })));
+    panel.onDidDispose(() => { this.panel = this.host = null; if (this.child) this.child.kill("SIGTERM"); });
+    this.panel = this.host = panel;
+  }
+
+  post(m) { if (this.panel) this.panel.webview.postMessage(m); }
+
+  /** Opens the page on this room; a page just made opens the one it was last on, so that's this one. */
+  async show(id) {
+    await this.context.globalState.update("room", id);
+    if (!this.panel) return this.open();
+    this.panel.reveal();
+    await this.refresh(false);
+    return this.load(id);
+  }
+
+  workdir() { return Chat.prototype.workdir.call(this); }
+  remoteFolder() { return Chat.prototype.remoteFolder.call(this); }
+  diffColumn() { return Chat.prototype.diffColumn.call(this); }
+
+  /** Where the room works: where it was made, if that's still here; else this window's folder. */
+  cwd() { return this.room && this.room.cwd && fs.existsSync(this.room.cwd) ? this.room.cwd : this.workdir(); }
+
+  async handle(m) {
+    if (m.type === "ready") return this.refresh(true);
+    if (m.type === "openRoom") return this.load(m.id);
+    if (m.type === "newRoom") return this.create(m);
+    if (m.type === "updateRoom") return this.update(m.changes);
+    if (m.type === "deleteRoom") return this.remove(m.id, m.title);
+    if (m.type === "clearRoom") return this.clear();
+    if (m.type === "saveRole") return this.post(await agentResult(["role-save"], JSON.stringify(m.role)));
+    if (m.type === "deleteRole") {
+      const yes = "删除";
+      if (await vscode.window.showWarningMessage(`删除角色模板“${m.name}”？已经用了它的成员不受影响。`, { modal: true }, yes) !== yes) return this.post({ type: "roles", items: (await agentResult(["room-list"])).roles });
+      return this.post(await agentResult(["role-delete", m.id]));
+    }
+    if (m.type === "send") return this.send(m.text, m.to);
+    if (m.type === "stop") { if (this.child) this.child.kill("SIGTERM"); return; }
+    if (m.type === "permissionAnswer") { const { type, ...reply } = m; if (this.child) this.child.stdin.write(JSON.stringify(reply) + "\n"); return; }
+    if (m.type === "permission") return Chat.prototype.setPermission.call(this, m.mode);
+    if (m.type === "viewChange") return Chat.prototype.viewChange.call(this, m);
+    if (m.type === "undoFile") return Chat.prototype.undo.call(this, m, [m.path]);
+    if (m.type === "undoTurn") return Chat.prototype.undo.call(this, m, null);
+    if (m.type === "openFile") return Chat.prototype.openFile.call(this, m.path, m.line);
+    if (m.type === "openMinutes") {
+      if (!this.room) return;
+      if (!fs.existsSync(this.room.minutes)) fs.writeFileSync(this.room.minutes, `# ${this.room.title} · 记录\n\n还没有记录。给成员勾上“旁听记录”后，它写的记录会追加到这里。\n`);
+      return vscode.window.showTextDocument(vscode.Uri.file(this.room.minutes), { preview: false, viewColumn: vscode.ViewColumn.Beside });
+    }
+    if (m.type === "connections") return vscode.commands.executeCommand("carnot.connections");
+    if (m.type === "copy") return vscode.env.clipboard.writeText(m.text);
+  }
+
+  confirmBypass() { return Chat.prototype.confirmBypass.call(this); }
+
+  async refresh(first) {
+    const [rooms, status, models] = await Promise.all([agentResult(["room-list"]), agentResult(["status"]), agentResult(["models"])]);
+    this.post({ type: "init", rooms: rooms.items, roles: rooms.roles, providers: status.items, models: models.items,
+                permission: permissionMode(), folder: this.workdir(), busy: !!this.child });
+    if (first) {
+      const last = this.context.globalState.get("room");
+      const id = rooms.items.some(r => r.id === last) ? last : rooms.items[0] && rooms.items[0].id;
+      if (id) await this.load(id);
+    }
+  }
+
+  async load(id) {
+    if (this.child) return vscode.window.showWarningMessage("协作室还在讨论，先停下来再切换。");
+    const r = await agentResult(["room-get", id]);
+    if (!r || r.type !== "room") return;
+    this.room = r.room;
+    await this.context.globalState.update("room", id);
+    this.post({ type: "room", room: r.room, log: r.log });
+  }
+
+  async create(m) {
+    const r = await agentResult(["room-new"], JSON.stringify({ title: m.title, topic: m.topic, members: m.members || [], settings: m.settings, cwd: this.workdir() }));
+    this.room = r.room;
+    await this.context.globalState.update("room", r.room.id);
+    this.post({ type: "room", room: r.room, log: [] });
+    this.post({ type: "rooms", items: (await agentResult(["room-list"])).items });
+  }
+
+  async update(changes) {
+    if (!this.room) return;
+    const r = await agentResult(["room-update", this.room.id], JSON.stringify(changes));
+    if (r && r.type === "room") { this.room = r.room; this.post({ type: "roomInfo", room: r.room }); }
+    this.post({ type: "rooms", items: (await agentResult(["room-list"])).items });
+  }
+
+  async remove(id, title) {
+    const yes = "删除";
+    if (await vscode.window.showWarningMessage(`删除协作室“${title}”和它的全部发言记录？`, { modal: true }, yes) !== yes) return;
+    if (this.child && this.room && this.room.id === id) this.child.kill("SIGTERM");
+    await agentResult(["room-delete", id]);
+    if (this.room && this.room.id === id) { this.room = null; this.post({ type: "room", room: null, log: [] }); }
+    return this.refresh(false);
+  }
+
+  async clear() {
+    if (!this.room || this.child) return;
+    const yes = "清空";
+    if (await vscode.window.showWarningMessage("清空这个协作室的发言记录？成员会从头开始，不再记得之前说过的话。", { modal: true }, yes) !== yes) return;
+    const r = await agentResult(["room-clear", this.room.id]);
+    this.room = r.room;
+    this.post({ type: "room", room: r.room, log: [] });
+  }
+
+  async send(text, to) {
+    if (!this.room) return;
+    if (this.child) {      // a discussion is going: this goes in the record, and members see it on their next turn
+      const r = await agentResult(["room-say", this.room.id], JSON.stringify({ text, to }));
+      if (r && r.type === "said") this.post({ type: "event", event: r });
+      return;
+    }
+    if (!this.room.members.length) return this.post({ type: "error", text: "先添加至少一个成员。" });
+    this.post({ type: "busy", on: true });
+    try {
+      await agent(["room-run", "--room", this.room.id, "--cwd", this.cwd(), "--permission", permissionMode()], {
+        input: JSON.stringify({ text, to: to && to.length ? to : null }) + "\n",
+        keepOpen: true,
+        env: remote.env(this.remoteFolder()),
+        onSpawn: c => { this.child = c; },
+        onEvent: e => {
+          this.post({ type: "event", event: e });
+          if (e.type === "done" && this.child) this.child.stdin.end();
+        },
+      });
+    } finally {
+      this.child = null;
+      this.post({ type: "busy", on: false });
+      const r = await agentResult(["room-get", this.room.id]).catch(() => null);
+      if (r && r.type === "room") { this.room = r.room; this.post({ type: "roomInfo", room: r.room }); }
+    }
+  }
+}
+
 /** The folder of the file being edited: its workspace folder if it has one, else where it is. */
 function currentFolder() {
   const uri = vscode.window.activeTextEditor?.document.uri;
+  if (uri && uri.scheme === "vscode-remote" && remote.active()) {   // a path on the remote machine
+    const wf = vscode.workspace.getWorkspaceFolder(uri);
+    return wf ? wf.uri.path : path.posix.dirname(uri.path);
+  }
   if (uri && uri.scheme === "file") {
     const wf = vscode.workspace.getWorkspaceFolder(uri);
     return wf ? wf.uri.fsPath : path.dirname(uri.fsPath);
@@ -556,11 +766,12 @@ function currentFolder() {
 }
 
 function activate(context) {
+  remote.start(context);
   const chat = new Chat(context);
   const tabs = new Set();
   const openHere = () => {
     const folder = currentFolder();
-    const panel = vscode.window.createWebviewPanel("carnot.tab", `Carnot · ${path.basename(folder) || folder}`, vscode.ViewColumn.Beside,
+    const panel = vscode.window.createWebviewPanel("carnot.tab", `Carnot · ${path.posix.basename(folder) || folder}`, vscode.ViewColumn.Beside,
       { enableScripts: true, retainContextWhenHidden: true });
     panel.iconPath = vscode.Uri.joinPath(context.extensionUri, "media", "editor-icon.svg");
     const tab = new Chat(context, folder);
@@ -573,7 +784,9 @@ function activate(context) {
     });
     return tab;
   };
+  const room = theRoom = new Room(context);
   const reg = (name, fn) => context.subscriptions.push(vscode.commands.registerCommand(name, fn));
+  reg("carnot.room", () => room.open());
   context.subscriptions.push(vscode.workspace.registerTextDocumentContentProvider(DIFF_SCHEME, diffProvider));
   context.subscriptions.push(vscode.window.registerWebviewViewProvider("carnot.chat", chat, { webviewOptions: { retainContextWhenHidden: true } }));
   reg("carnot.openHere", openHere);
@@ -594,7 +807,7 @@ function activate(context) {
   context.subscriptions.push(vscode.window.onDidChangeWindowState(s => {
     if (s.focused) for (const c of [chat, ...tabs]) if (c.host) c.reloadModels().catch(() => {});
   }));
-  return { chat, tabs, agent, agentResult };
+  return { chat, tabs, room, agent, agentResult };
 }
 
 module.exports = { activate, deactivate() {} };

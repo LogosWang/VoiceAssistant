@@ -9,14 +9,19 @@ import tempfile
 import time
 
 import attachments
+import local_gpu
 import computer
 import model_choice
 import providers
+import remote
 import shared
 
 MAX_OUTPUT = 30000     # characters of a tool's output kept for showing
 AUTH_ERROR = re.compile(r"/login|authentication_failed|not logged in|oauth token|\b401\b|unauthori[sz]ed"
                         r"|api key not valid|invalid api key|auth method", re.I)
+# The vendor lists a model the account's plan doesn't include. Claude Code calls that an
+# authentication failure, but the key is fine.
+MODEL_DENIED = re.compile(r"do not have permission to access ([\w.\-]+)", re.I)
 
 
 class Agent:
@@ -26,8 +31,10 @@ class Agent:
     questions it would otherwise deny: given the request, it returns {"allow": bool, ...}."""
 
     def __init__(self, provider, workdir, permission, system="", add_dirs=(), session=None,
-                 on_text=None, on_flush=None, on_log=None, on_session=None, on_tool=None, on_step=None, on_permission=None, may_schedule=True):
+                 on_text=None, on_flush=None, on_log=None, on_session=None, on_tool=None, on_step=None, on_permission=None, may_schedule=True, model=None, effort=None, fork=False):
         self.provider = provider
+        self.fork = fork    # Claude Code: resume a copy of the session, so the one it came from stays as it was
+        self.model, self.effort = model or None, effort or None   # a room member's own; else the one chosen for the provider
         self.stopping = False
         self.may_schedule = may_schedule   # a scheduled task doesn't get to make more of them
         self.workdir = workdir
@@ -134,7 +141,7 @@ class Agent:
         # nothing can ask on the other CLIs from here, so "ask each time" means change nothing
         mode = "manual" if asked else "plan" if self.permission == "manual" and self.on_permission else providers.normalize_permission(self.permission)
         sid = self.session
-        model, effort = model_choice.resolve(self.provider)
+        model, effort = self.resolve()
         cli = shutil.which(p["cli"]) or p["cli"]
         dirs = [shared.MEMORY_DIR] + dirs
         if p["engine"] == "codex":
@@ -144,10 +151,12 @@ class Agent:
                 cmd += ["-c", f'model="{model}"']
             if effort:
                 cmd += ["-c", f'model_reasoning_effort="{effort}"']
-            if computer.mode() != "off":
-                spec = computer.server_spec()
-                cmd += ["-c", "mcp_servers.carnot_computer.command=" + json.dumps(spec["command"]),
-                        "-c", "mcp_servers.carnot_computer.args=" + json.dumps(spec["args"])]
+            servers = {"carnot_computer": computer.server_spec()} if computer.mode() != "off" else {}
+            if remote.info():
+                servers["carnot_remote"] = remote.server_spec()
+            for name, spec in servers.items():
+                cmd += ["-c", f"mcp_servers.{name}.command=" + json.dumps(spec["command"]),
+                        "-c", f"mcp_servers.{name}.args=" + json.dumps(spec["args"])]
             if mode == "bypassPermissions":
                 cmd.append("--dangerously-bypass-approvals-and-sandbox")
             else:  # -c, because a resumed session takes no --sandbox or --add-dir
@@ -165,7 +174,7 @@ class Agent:
             cmd += ["--include-directories", ",".join(dirs)]
             return cmd + (["--resume", sid] if sid else [])
         cu = computer.mode()
-        system = "\n\n".join(s for s in (self.system, shared.memory_prompt(), computer.prompt(cu)) if s)
+        system = "\n\n".join(s for s in (self.system, shared.memory_prompt(), computer.prompt(cu), remote.prompt()) if s)
         # Claude Code's own per-project memory would split what's remembered
         cmd = [cli, "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
                "--permission-mode", mode, "--append-system-prompt", system,
@@ -175,10 +184,16 @@ class Agent:
         allowed = []
         if self.may_schedule and mode in ("auto", "acceptEdits"):
             allowed.append(f"Bash({shared.schedules_tool()} schedule-*)")
+        servers = {}
         if cu != "off":
-            cmd += ["--mcp-config", json.dumps({"mcpServers": {computer.SERVER: computer.server_spec()}})]
+            servers[computer.SERVER] = computer.server_spec()
             if mode in ("auto", "acceptEdits"):  # turned on by the user; taking the mouse still asks
                 allowed.append("mcp__" + computer.SERVER)
+        if remote.info():
+            servers[remote.SERVER] = remote.server_spec()
+            allowed += remote.allowed(mode)
+        if servers:
+            cmd += ["--mcp-config", json.dumps({"mcpServers": servers})]
         if allowed:
             cmd.append("--allowedTools=" + ",".join(allowed))
         if model:
@@ -190,8 +205,13 @@ class Agent:
         for d in [os.path.expanduser(d) for d in self.add_dirs] + dirs:
             cmd += ["--add-dir", d]
         if sid:
-            cmd += ["--resume", sid]
+            cmd += ["--resume", sid] + (["--fork-session"] if self.fork else [])
         return cmd
+
+    def resolve(self):
+        if self.model:
+            return self.model, self.effort
+        return model_choice.resolve(self.provider)
 
     def _prompt(self, text):
         """CLIs without a system prompt flag get the shared context with the message, every turn,
@@ -202,7 +222,10 @@ class Agent:
             return text
         parts = [shared.instructions_prompt(), shared.memory_prompt()]
         if providers.PROVIDERS[self.provider]["engine"] == "codex":  # gemini has no flag for an MCP server
-            parts.append(computer.prompt())
+            parts += [computer.prompt(), remote.prompt()]
+        elif remote.info():
+            parts.append(f"# 项目在远程主机上\n用户的项目在远程主机 {remote.info()['host']} 上，你在这里没有办法读写它。"
+                         "请直接告诉用户：在远程窗口里请换用 Claude、ChatGPT 或其他基于 Claude Code 的连接。")
         if not self.session and self.system:
             parts.insert(0, self.system)
         return "\n\n".join(p for p in parts if p) + f"\n\n# 用户的消息\n{text}"
@@ -333,6 +356,22 @@ class Agent:
             providers.fix_path(fresh=True)  # installed since the shell was last asked?
         if not shutil.which(p["cli"]):
             return "missing", p["cli"]
+        if p.get("local"):
+            found = providers.local_models(self.provider)
+            if found is None:
+                return "failed", "Ollama 没有在运行。请打开 Ollama 应用后再试。"
+            if not found:
+                return "failed", "Ollama 里还没有模型。请先在终端里下载一个支持工具调用的模型，比如 ollama pull gpt-oss:20b。"
+            model_choice.refresh(self.provider)   # one pulled or removed since the list was made
+            model = self.resolve()[0]
+            if self.model and self.model not in found:
+                return "failed", f"Ollama 里没有模型 {self.model}。"
+            if model:
+                self._tool_start("local_model", "准备本地模型", {"model": model})
+                ok, note = local_gpu.make_room(p["base_url"], model, log=self.log)
+                self._tool_end("local_model", note or "已加载", not ok)
+                if not ok:
+                    return "failed", note
         text, dirs = self._attachments(text, dirs)
         if self.stopping:
             return "stopped", ""
@@ -342,7 +381,7 @@ class Agent:
         handler = getattr(self, f"_{p['engine']}_event")
         errf = tempfile.TemporaryFile(mode="w+")
         self.proc = subprocess.Popen(self.command(list(dirs)), cwd=self.workdir, text=True, bufsize=1,
-                                     env=providers.apply_env(self.provider), stdin=subprocess.PIPE,
+                                     env=providers.apply_env(self.provider, self.resolve()[0]), stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, stderr=errf)
         stays_open = self.on_permission and p["engine"] == "claude"
         self.proc.stdin.write(self._prompt(text))  # via stdin so the prompt can't be parsed as a flag
@@ -358,6 +397,11 @@ class Agent:
             if ev.get("type") == "control_request":
                 self._answer(ev)
                 continue
+            denied = ev.get("type") in ("error", "result", "assistant") and MODEL_DENIED.search(json.dumps(ev))
+            if denied:
+                st["denied"] = denied.group(1)
+                self.proc.terminate()
+                break
             if self.is_auth_error(ev):
                 auth_failed = True  # it would only retry for a minute with the same credentials
                 self.proc.terminate()
@@ -375,6 +419,10 @@ class Agent:
             providers.gemini_refused()
             return "failed", ("Google 不再允许免费个人账号通过 Gemini CLI 使用，所以网页登录成功了也连不上。"
                               "请在连接设置里填 Gemini API Key（aistudio.google.com/apikey）。")
+        denied = st.get("denied") or (MODEL_DENIED.search(err) or [None, None])[1]
+        if denied:
+            self.session = before
+            return "failed", f"key 没问题，但你的账号或套餐不能用模型 {denied}。请在模型菜单里换一个模型。"
         stopped = self.stopping or rc in (-15, 143)  # 143: the CLI caught the signal and exited itself
         if auth_failed or (rc != 0 and not stopped and AUTH_ERROR.search(err)):
             self.session = before  # that turn didn't happen; keep the conversation

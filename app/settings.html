@@ -111,6 +111,7 @@ const NOTE = {
   zcode: "填 GLM 的 API Key，国内智谱和海外 Z.ai 的按量 API 或 Coding Plan 都可以，保存时自动选能用的线路。通过 Claude Code 运行。",
   deepseek: "填 DeepSeek 的 API Key，通过 Claude Code 运行。",
   doubao: "填火山方舟 Coding Plan 的 API Key，通过 Claude Code 运行。",
+  ollama: "用这台 Mac 上 Ollama 里的模型，不用 Key，不联网。先打开 Ollama 应用，在终端里用 ollama pull 下载支持工具调用的模型（点“找模型”）。通过 Claude Code 运行。",
 };
 const MODES = [
   ["plan", "只读规划", "只读文件和给出方案，不做任何修改。"],
@@ -128,7 +129,7 @@ function build(p) {
     <div class="note"></div>
     <div class="acts modelline"><span class="mlabel">模型</span><select class="mdl" title="从下一条指令开始生效"></select><span class="mlabel eflabel">Effort</span><select class="eff" title="思考力度，从下一条指令开始生效"></select></div>
     <div class="acts sub-acts"><button class="login"></button><button class="logout quiet">退出登录</button><button class="install">安装</button></div>
-    <div class="acts" style="margin-top:6px"><input type="password" placeholder="粘贴 API Key" autocomplete="off" spellcheck="false"><button class="save">保存</button><button class="del quiet">删除 Key</button><button class="get quiet">获取 Key</button></div>`;
+    <div class="acts keyline" style="margin-top:6px"><input type="password" placeholder="粘贴 API Key" autocomplete="off" spellcheck="false"><button class="save">保存</button><button class="del quiet">删除 Key</button><button class="get quiet">获取 Key</button></div>`;
   const $ = s => r.querySelector(s);
   $(".name").textContent = p.name; $(".note").textContent = NOTE[p.id];
   $(".use").onclick = () => server({type: "use", provider: p.id});
@@ -186,7 +187,10 @@ window.carnot = ev => {
     r.classList.toggle("cur", ev.current === p.id);
     $(".note").textContent = NOTE[p.id] + (p.endpoint ? ` 当前线路：${p.endpoint}。` : "");
     const st = $(".st");
-    st.textContent = !p.installed ? `需要先安装 ${p.needs}` : p.has_key ? "已连接（API Key）" : p.signed_in ? "已连接（订阅登录）" : "未连接";
+    st.textContent = !p.installed ? `需要先安装 ${p.needs}` : p.local ? (!p.local.running ? "Ollama 没有运行" : p.local.models ? `可用（${p.local.models} 个模型）` : "Ollama 里还没有模型")
+      : p.has_key ? "已连接（API Key）" : p.signed_in ? "已连接（订阅登录）" : "未连接";
+    $("input").style.display = $(".save").style.display = p.local ? "none" : "";
+    $(".get").textContent = p.local ? "找模型" : "获取 Key";
     st.classList.toggle("ok", p.ready);
     $(".use").textContent = ev.current === p.id ? "使用中" : "使用";
     $(".login").style.display = p.login && p.installed ? "" : "none";

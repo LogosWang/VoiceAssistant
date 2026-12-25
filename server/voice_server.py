@@ -60,7 +60,8 @@ SCREEN_OFF = ("停止看屏幕", "别看屏幕", "不用看屏幕", "不要看�
 SCREEN_ON = ("看屏幕", "看我的屏幕", "看一下屏幕", "看看屏幕", "打开屏幕共享", "开启屏幕共享", "共享屏幕")
 SWITCH_WORDS = ("切换到", "切换成", "换成", "换到", "改用")
 PROVIDER_WORDS = {"claude": "claude", "克劳德": "claude", "chatgpt": "chatgpt", "gpt": "chatgpt", "gemini": "gemini",
-                  "zcode": "zcode", "智谱": "zcode", "deepseek": "deepseek", "豆包": "doubao"}
+                  "zcode": "zcode", "智谱": "zcode", "deepseek": "deepseek", "豆包": "doubao",
+                  "ollama": "ollama", "本地模型": "ollama", "本地": "ollama"}
 BEEP_WAKE = "/System/Library/Sounds/Tink.aiff"
 BEEP_DONE = "/System/Library/Sounds/Pop.aiff"
 BEEP_CANCEL = "/System/Library/Sounds/Basso.aiff"
@@ -848,7 +849,8 @@ def main():
     if args.ui:
         shared.seed_memory()
         shared.sync_skills()
-        a.bots = bots.Manager(cfg["claude"], a._transcribe, log, a.refresh_state, a._report_sessions)
+        a.bots = bots.Manager(cfg["claude"], a._transcribe, log, a.refresh_state, a._report_sessions,
+                              on_switch=lambda pid: (a.bridge.switch(pid), a._report_providers()))
         a.bots.start()
         a.bots.changed()
         a.schedules = schedules.Manager(cfg["claude"], log, a._report_sessions, args.dry_run)

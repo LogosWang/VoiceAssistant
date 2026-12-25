@@ -28,6 +28,7 @@ import cli_install
 import computer
 import model_choice
 import providers
+import room
 import schedules
 import sessions
 import shared
@@ -100,6 +101,90 @@ def run(args):
     out(type="done", status=status, detail=detail)
 
 
+def room_run(args):
+    """One message through a room. stdin: {"text", "to"} as one line, then answers to questions,
+    each with the id of the question it answers."""
+    shared.turn_started()
+    lock = threading.Lock()
+    def emit(ev):
+        with lock:
+            out(**ev)
+    waiting = {}                       # question id -> its queue
+    gone = threading.Event()           # the extension closed our input: nobody is there to answer
+    def ask(member, request):
+        if gone.is_set():
+            return {"allow": False, "message": "没有人回答这个确认。"}
+        q = waiting.setdefault(request["id"], queue.SimpleQueue())
+        emit({"type": "permission", "member": member, **request})
+        answer = q.get()
+        waiting.pop(request["id"], None)
+        return answer or {"allow": False, "message": "没有人回答这个确认。"}
+    first = json.loads(sys.stdin.readline() or "{}")
+    def read_answers():
+        for line in sys.stdin:
+            with contextlib.suppress(ValueError):
+                a = json.loads(line)
+                waiting.setdefault(a.get("id"), queue.SimpleQueue()).put(a)
+        gone.set()
+        for q in list(waiting.values()):
+            q.put(None)
+    threading.Thread(target=read_answers, daemon=True).start()
+    talk = room.Discussion(args.room, args.cwd, args.permission, emit, ask)
+    def stop(*_):
+        talk.stop()
+        for q in list(waiting.values()):
+            q.put(None)
+    signal.signal(signal.SIGTERM, stop)
+    tree = checkpoints.snapshot(args.cwd)
+    try:
+        status = talk.run(first.get("text", ""), first.get("to"))
+    except ValueError as e:
+        emit({"type": "done", "status": "failed", "detail": str(e)})
+        return
+    after = checkpoints.snapshot(args.cwd) if tree else None
+    if tree:
+        point = {"before": tree, "after": after, "cwd": args.cwd, "files": checkpoints.changes(args.cwd, tree, after)}
+        if point["files"]:
+            emit({"type": "checkpoint", **point})
+    emit({"type": "done", "status": status})
+
+
+def room_command(args):
+    try:
+        if args.action == "room-list":
+            out(type="rooms", items=room.listing(), roles=room.roles())
+        elif args.action == "room-new":
+            d = json.loads(sys.stdin.read() or "{}")
+            r = room.create(d.get("title", ""), d.get("topic", ""), d.get("cwd") or os.path.expanduser("~"), d.get("members") or [], d.get("settings"))
+            out(type="room", room=r, log=[])
+        elif args.action == "room-import":
+            r = room.from_conversation(args.conversation, args.provider, args.cwd)
+            out(type="room", room=r, log=room.read_log(r["id"]))
+        elif args.action == "room-get":
+            r = room.get(args.id)
+            if not r:
+                raise ValueError("没有这个协作室")
+            out(type="room", room=r, log=room.read_log(args.id))
+        elif args.action == "room-update":
+            out(type="room", room=room.update(args.id, json.loads(sys.stdin.read() or "{}")))
+        elif args.action == "room-say":
+            d = json.loads(sys.stdin.read() or "{}")
+            out(type="said", entry=room.say(args.id, d.get("text", "").strip(), d.get("to") or None))
+        elif args.action == "room-clear":
+            out(type="room", room=room.clear_log(args.id), log=[])
+        elif args.action == "role-save":
+            d = json.loads(sys.stdin.read() or "{}")
+            out(type="roles", items=room.save_role(d.get("name"), d.get("text"), d.get("id")))
+        elif args.action == "role-delete":
+            out(type="roles", items=room.delete_role(args.id))
+        elif args.action == "room-delete":
+            room.delete(args.id)
+            out(type="ok")
+    except ValueError as e:
+        out(type="error", text=str(e))
+        sys.exit(1)
+
+
 def remember_commands(step):
     """Claude Code says what commands it has when a session starts; the menu needs them before that."""
     hidden = set(step.get("terminal") or []) | NOT_IN_CHAT
@@ -156,6 +241,20 @@ def main():
     r.add_argument("--retry", action="store_true")
     r.add_argument("--permission", default=providers.DEFAULT_PERMISSION)
     r.add_argument("--dir", action="append", default=[])
+    rr = sub.add_parser("room-run")
+    rr.add_argument("--room", required=True)
+    rr.add_argument("--cwd", default=os.path.expanduser("~"))
+    rr.add_argument("--permission", default=providers.DEFAULT_PERMISSION)
+    sub.add_parser("room-list")
+    sub.add_parser("room-new")
+    ri = sub.add_parser("room-import")
+    ri.add_argument("--conversation", required=True)
+    ri.add_argument("--provider", required=True, choices=list(providers.PROVIDERS))
+    ri.add_argument("--cwd", default=os.path.expanduser("~"))
+    sub.add_parser("role-save")
+    sub.add_parser("role-delete").add_argument("id")
+    for name in ("room-get", "room-update", "room-say", "room-clear", "room-delete"):
+        sub.add_parser(name).add_argument("id")
     sub.add_parser("schedule-list")
     sub.add_parser("schedule-add").add_argument("task")
     su = sub.add_parser("schedule-update")
@@ -196,6 +295,10 @@ def main():
 
     if args.action == "run":
         run(args)
+    elif args.action == "room-run":
+        room_run(args)
+    elif args.action.startswith(("room-", "role-")):
+        room_command(args)
     elif args.action == "status":
         out(**providers.statuses())
     elif args.action.startswith("schedule-"):

@@ -1,0 +1,721 @@
+// Carnot collaboration room: the page. Several AIs on one topic; see server/room.py.
+const vs = acquireVsCodeApi();
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+function inline(s) {   // s is already escaped
+  return s.replace(/`([^`\n]+)`/g, "<code>$1</code>")
+    .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
+    .replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>")
+    .replace(/\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2">$1</a>');
+}
+
+function codeBlock(lang, code) {
+  return `<div class="code"><div class="codehead"><span>${esc(lang || "")}</span><button class="copy">复制</button></div><pre><code>${esc(code)}</code></pre></div>`;
+}
+
+function markdown(src) {
+  const out = [], parts = src.split(/```/);
+  parts.forEach((part, i) => {
+    if (i % 2) {  // inside a fence (an unfinished one, while streaming, counts too)
+      const nl = part.indexOf("\n");
+      out.push(codeBlock(nl < 0 ? "" : part.slice(0, nl).trim(), nl < 0 ? "" : part.slice(nl + 1).replace(/\n$/, "")));
+      return;
+    }
+    let list = null, para = [], table = [];
+    const close = () => { if (list) { out.push(`</${list}>`); list = null; } };
+    const flush = () => { if (para.length) { out.push(`<p>${inline(esc(para.join("\n"))).replace(/\n/g, "<br>")}</p>`); para = []; } };
+    const flushTable = () => {
+      if (!table.length) return;
+      const cells = l => l.trim().replace(/^\||\|$/g, "").split("|").map(c => inline(esc(c.trim())));
+      const body = table.slice(2).map(l => `<tr>${cells(l).map(c => `<td>${c}</td>`).join("")}</tr>`).join("");
+      out.push(`<div class="tablewrap"><table><tr>${cells(table[0]).map(c => `<th>${c}</th>`).join("")}</tr>${body}</table></div>`);
+      table = [];
+    };
+    const lines = part.split("\n");
+    lines.forEach((line, n) => {
+      const isRow = /^\s*\|.*\|\s*$/.test(line);
+      if (isRow && (table.length || /^\s*\|[\s:|-]+\|\s*$/.test(lines[n + 1] || ""))) { flush(); close(); table.push(line); return; }
+      flushTable();
+      const h = line.match(/^(#{1,3})\s+(.*)/), ul = line.match(/^\s*[-*]\s+(.*)/), ol = line.match(/^\s*\d+\.\s+(.*)/), q = line.match(/^>\s?(.*)/);
+      if (h) { flush(); close(); out.push(`<h${h[1].length}>${inline(esc(h[2]))}</h${h[1].length}>`); }
+      else if (q) { flush(); close(); out.push(`<blockquote>${inline(esc(q[1]))}</blockquote>`); }
+      else if (ul || ol) {
+        flush();
+        const kind = ul ? "ul" : "ol";
+        if (list !== kind) { close(); out.push(`<${kind}>`); list = kind; }
+        out.push(`<li>${inline(esc((ul || ol)[1]))}</li>`);
+      }
+      else if (!line.trim()) { flush(); close(); }
+      else { close(); para.push(line); }
+    });
+    flushTable(); flush(); close();
+  });
+  return out.join("");
+}
+
+// ---------- tool calls: what went in, what came out ----------
+
+const PATH_TOOLS = ["Read", "Edit", "Write", "MultiEdit", "NotebookEdit"];
+function toolTitle(p) {
+  const i = p.input || {};
+  if (PATH_TOOLS.includes(p.name) && i.file_path) return i.file_path;
+  return i.description || i.pattern || i.query || i.url || i.prompt || (typeof i.command === "string" ? i.command.split("\n")[0] : "") || "";
+}
+
+/** Line diff by longest common subsequence; big edits just show old then new. */
+function lineDiff(oldText, newText) {
+  const a = (oldText || "").split("\n"), b = (newText || "").split("\n");
+  if (a.length * b.length > 250000) return [...a.map(l => "-" + l), ...b.map(l => "+" + l)];
+  const t = Array.from({ length: a.length + 1 }, () => new Int32Array(b.length + 1));
+  for (let i = a.length - 1; i >= 0; i--) for (let j = b.length - 1; j >= 0; j--) t[i][j] = a[i] === b[j] ? t[i + 1][j + 1] + 1 : Math.max(t[i + 1][j], t[i][j + 1]);
+  const out = []; let i = 0, j = 0;
+  while (i < a.length || j < b.length) {
+    if (i < a.length && j < b.length && a[i] === b[j]) { out.push(" " + a[i]); i++; j++; }
+    else if (i < a.length && (j === b.length || t[i + 1][j] >= t[i][j + 1])) out.push("-" + a[i++]);
+    else out.push("+" + b[j++]);
+  }
+  return out;
+}
+
+function diffLines(p) {
+  const i = p.input || {};
+  if (p.patch && p.patch.length) return p.patch.flatMap((h, n) => [...(n ? ["…"] : []), ...h.lines]);
+  if (p.name === "Edit" && i.old_string !== undefined) return lineDiff(i.old_string, i.new_string);
+  if (p.name === "MultiEdit" && i.edits) return i.edits.flatMap((e, n) => [...(n ? ["…"] : []), ...lineDiff(e.old_string, e.new_string)]);
+  if (p.name === "Write" && typeof i.content === "string") return i.content.split("\n").map(l => "+" + l);
+  return null;
+}
+
+function block(label, text, cls, openByDefault) {
+  const d = document.createElement("div"); d.className = "tblock " + (cls || "");
+  const l = document.createElement("span"); l.className = "tlabel"; l.textContent = label;
+  const body = document.createElement("pre"); body.className = "tbody"; body.textContent = text;
+  const c = document.createElement("button"); c.className = "copy"; c.textContent = "复制"; c.dataset.text = text;
+  d.append(l, body, c);
+  if (text.split("\n").length > 6 && !openByDefault) {
+    body.classList.add("short");
+    const more = document.createElement("button"); more.className = "more"; more.textContent = "展开";
+    more.onclick = () => { const s = body.classList.toggle("short"); more.textContent = s ? "展开" : "收起"; };
+    d.append(more);
+  }
+  return d;
+}
+
+function drawTool(card, p) {
+  card.textContent = "";
+  card.className = "tool " + (!p.done ? "running" : p.error ? "failed" : "ok");
+  const head = document.createElement("div"); head.className = "thead";
+  const dot = document.createElement("span"); dot.className = "dot";
+  const name = document.createElement("span"); name.className = "tname"; name.textContent = p.name;
+  const tt = toolTitle(p);
+  const isPath = PATH_TOOLS.includes(p.name) && (p.input || {}).file_path;
+  const title = document.createElement("span"); title.className = "ttitle"; title.title = tt;
+  title.textContent = isPath ? tt.split("/").filter(Boolean).slice(-3).join("/") : tt;
+  head.append(dot, name, title);
+  const i = p.input || {};
+  if (PATH_TOOLS.includes(p.name) && i.file_path) {
+    title.classList.add("link");
+    title.onclick = () => vs.postMessage({ type: "openFile", path: i.file_path, line: p.patch && p.patch[0] ? p.patch[0].newStart : i.offset });
+  }
+  card.append(head);
+  if (p.name === "ExitPlanMode" || p.name === "AskUserQuestion") {  // the question card shows these; afterwards the plan folds
+    if (i.plan) { const d = document.createElement("details"); d.className = "tplan"; d.innerHTML = `<summary>计划</summary><div class="body">${markdown(i.plan)}</div>`; card.append(d); }
+    return;
+  }
+  const body = document.createElement("div"); body.className = "tcontent";
+  const diff = diffLines(p);
+  if (diff && !p.error) {
+    const added = diff.filter(l => l[0] === "+").length, gone = diff.filter(l => l[0] === "-").length;
+    const stat = document.createElement("span"); stat.className = "tstat"; stat.textContent = `+${added} −${gone}`; head.append(stat);
+    const box = document.createElement("div"); box.className = "diff" + (diff.length > 24 ? " short" : "");
+    for (const l of diff) {
+      const row = document.createElement("div");
+      row.className = l[0] === "+" ? "add" : l[0] === "-" ? "del" : l === "…" ? "gap" : "ctx";
+      row.textContent = l === "…" ? "⋯" : l[0] === "+" || l[0] === "-" ? l[0] + " " + l.slice(1) : "  " + l.slice(1);
+      box.append(row);
+    }
+    body.append(box);
+    if (diff.length > 24) {
+      const more = document.createElement("button"); more.className = "more"; more.textContent = "展开";
+      more.onclick = () => { const s = box.classList.toggle("short"); more.textContent = s ? "展开" : "收起"; };
+      body.append(more);
+    }
+  } else if (typeof i.command === "string") {
+    body.append(block("IN", i.command, "in", true));
+  } else if (i.changes) {
+    body.append(block("IN", i.changes.map(c => `${c.kind || "change"} ${c.path || ""}`).join("\n"), "in", true));
+  } else if (p.name !== "Read" && Object.keys(i).length) {
+    body.append(block("IN", JSON.stringify(i, null, 2), "in"));
+  }
+  if (p.done && p.output && !(diff && !p.error)) {
+    if (p.name === "Read" && !p.error) {
+      const d = document.createElement("details"); const s = document.createElement("summary");
+      s.textContent = `${p.output.split("\n").length} 行`; d.append(s, block("OUT", p.output, "out", true)); body.append(d);
+    } else body.append(block("OUT", p.output, p.error ? "out err" : "out"));
+  }
+  if (body.children.length) card.append(body);
+}
+
+function settle(card, text, cls) {
+  card.className = "approval done " + (cls || "");
+  card.textContent = text;
+  live && live.el && scroll();
+}
+function askButton(label, cls, fn) {
+  const b = document.createElement("button"); b.textContent = label; if (cls) b.className = cls; b.onclick = fn; return b;
+}
+const pendingCards = new Set();
+function addPermission(r, q) {
+  const card = document.createElement("div"); card.className = "approval"; pendingCards.add(card);
+  const reply = (data, text, cls) => { vs.postMessage({ type: "permissionAnswer", id: q.id, ...data }); pendingCards.delete(card); settle(card, text, cls); };
+  const row = document.createElement("div"); row.className = "aactions";
+  const reason = document.createElement("input"); reason.className = "areason";
+  if (q.tool === "ExitPlanMode") {
+    const t = document.createElement("div"); t.className = "atitle"; t.textContent = "计划已就绪，请审阅";
+    const plan = document.createElement("div"); plan.className = "aplan body"; plan.innerHTML = markdown(q.input.plan || "");
+    reason.placeholder = "想改哪里？写在这里，点“继续修改”";
+    row.append(
+      askButton("批准并自动改文件", "main", () => reply({ allow: true, updates: [{ type: "setMode", mode: "acceptEdits", destination: "session" }] }, "已批准计划，自动修改文件", "ok")),
+      askButton("批准，每步确认", "", () => reply({ allow: true, updates: [{ type: "setMode", mode: "default", destination: "session" }] }, "已批准计划，每步确认", "ok")),
+      askButton("继续修改", "", () => reply({ allow: false, message: reason.value.trim() || "先别动手，继续修改计划。" }, "已退回计划" + (reason.value.trim() ? "：" + reason.value.trim() : ""), "no")));
+    card.append(t, plan, reason, row);
+  } else if (q.tool === "AskUserQuestion") {
+    const answers = {};
+    const qs = q.input.questions || [];
+    const finish = () => reply({ allow: true, input: { ...q.input, answers } }, Object.entries(answers).map(([k, v]) => `${k} ${v}`).join("；"), "ok");
+    qs.forEach(item => {
+      const t = document.createElement("div"); t.className = "atitle"; t.textContent = item.question; card.append(t);
+      const opts = document.createElement("div"); opts.className = "aactions";
+      (item.options || []).forEach(o => {
+        const b = askButton(o.label, "", () => {
+          if (item.multiSelect) { b.classList.toggle("main"); answers[item.question] = [...opts.querySelectorAll("button.main")].map(x => x.textContent).join(", "); return; }
+          answers[item.question] = o.label; [...opts.children].forEach(x => x.classList.remove("main")); b.classList.add("main");
+          if (Object.keys(answers).length === qs.length) finish();
+        });
+        b.title = o.description || ""; opts.append(b);
+      });
+      card.append(opts);
+    });
+    reason.placeholder = "或者直接写答案";
+    row.append(askButton("提交", "main", () => {
+      if (reason.value.trim()) qs.forEach(i => { if (!answers[i.question]) answers[i.question] = reason.value.trim(); });
+      if (Object.keys(answers).length) finish();
+    }));
+    card.append(reason, row);
+  } else {
+    const i = q.input || {};
+    const t = document.createElement("div"); t.className = "atitle"; t.textContent = `允许 ${q.tool}？`;
+    card.append(t);
+    if (q.description && !i.file_path) { const d = document.createElement("div"); d.className = "adesc"; d.textContent = q.description; card.append(d); }
+    if (typeof i.command === "string") card.append(block("IN", i.command, "in", true));
+    else if (i.file_path) {
+      const f = document.createElement("div"); f.className = "adesc"; f.textContent = i.file_path; card.append(f);
+      row.append(askButton("差异视图", "", () => vs.postMessage({ type: "previewEdit", tool: q.tool, input: i })));
+    } else card.append(block("IN", JSON.stringify(i, null, 2), "in"));
+    reason.placeholder = "拒绝的理由（可不填）";
+    row.prepend(
+      askButton("允许", "main", () => reply({ allow: true }, `已允许 ${q.tool}`, "ok")),
+      ...(q.suggestions && q.suggestions.length ? [askButton("这次对话都允许", "", () => reply({ allow: true, always: true }, `已允许 ${q.tool}，这次对话不再询问`, "ok"))] : []),
+      askButton("拒绝", "", () => reply({ allow: false, message: reason.value.trim() || "用户拒绝了这个操作。" }, `已拒绝 ${q.tool}` + (reason.value.trim() ? "：" + reason.value.trim() : ""), "no")));
+    card.append(reason, row);
+  }
+  r.box.append(card); r.parts.push({ type: "approval", el: card });
+  follow = true; scroll();
+}
+function dropPending() { for (const c of pendingCards) settle(c, "已结束，没有回答", "no"); pendingCards.clear(); }
+
+// ---------- what a turn changed ----------
+
+function addChanges(r, point) {
+  if (!point || !point.files || !point.files.length) return;
+  const card = document.createElement("div"); card.className = "changes"; card.dataset.card = ++cardSeq;
+  const head = document.createElement("div"); head.className = "chead";
+  const label = document.createElement("span"); label.textContent = `这一轮改了 ${point.files.length} 个文件`;
+  const keep = askButton("保留", "", () => card.classList.add("kept"));
+  const undo = askButton("全部撤销", "", () => vs.postMessage({ type: "undoTurn", cwd: point.cwd, before: point.before, card: card.dataset.card }));
+  head.append(label, keep, undo); card.append(head);
+  for (const f of point.files) {
+    const row = document.createElement("div"); row.className = "cfile"; row.dataset.path = f.path;
+    const name = document.createElement("span"); name.className = "cname"; name.textContent = f.path; name.title = "查看差异";
+    name.onclick = () => vs.postMessage({ type: "viewChange", cwd: point.cwd, before: point.before, path: f.path, status: f.status });
+    const stat = document.createElement("span"); stat.className = "tstat"; stat.textContent = f.status === "A" ? `新建 +${f.added}` : f.status === "D" ? `删除 −${f.removed}` : `+${f.added} −${f.removed}`;
+    const u = askButton("撤销", "", () => vs.postMessage({ type: "undoFile", cwd: point.cwd, before: point.before, path: f.path, card: card.dataset.card }));
+    row.append(name, stat, u); card.append(row);
+  }
+  r.box.append(card); scroll();
+}
+
+// ---------- usage ----------
+
+// ---------- the room ----------
+
+const COLORS = ["#d97757", "#4c9be8", "#49b37a", "#b77fdb", "#d4a73a", "#e06c8b", "#3fb5b5", "#8a93a6"];
+const EFFORT_NAMES = { low: "低", medium: "中", high: "高", xhigh: "超高", max: "最高" };
+const MODE_NAMES = { plan: "计划模式（只读）", manual: "每次询问", acceptEdits: "可改文件", auto: "自动", bypassPermissions: "完全放行" };
+const SUMMARY = "请总结到目前为止的讨论：达成的共识、仍有的分歧、待定的问题，以及建议的下一步和分工。";
+let rooms = [], roles = [], providers = [], models = {}, room = null, entries = [], busy = false, permission = "auto", folder = "";
+let to = [];            // member ids the next message is for; empty is everyone
+let live = {};          // member id -> the bubble being written
+let follow = true, status = "", cardSeq = 0;
+const app = $("app");
+app.innerHTML = `
+<aside id="side">
+  <div class="shead"><span>协作室</span><button id="newRoom" class="small" title="新建协作室">＋ 新建</button></div>
+  <div id="rooms"></div>
+  <div class="shead"><span>成员</span><button id="addMember" class="small" title="添加成员">＋ 添加</button></div>
+  <div id="members"></div>
+  <div class="shead"><span>设置</span></div>
+  <div id="settings">
+    <label>发言方式<select id="order"><option value="turns">依次发言（能看到前面的人）</option><option value="together">同时发言（更快，同一轮互相看不到）</option></select></label>
+    <label>每条消息最多讨论<select id="rounds">${[1, 2, 3, 4, 5, 6].map(n => `<option value="${n}">${n} 轮</option>`).join("")}</select></label>
+    <label>权限<select id="permission">${Object.entries(MODE_NAMES).map(([k, v]) => `<option value="${k}">${v}</option>`).join("")}</select></label>
+    <button id="roles" class="link">管理角色模板…</button>
+    <button id="connections" class="link">连接设置…</button>
+  </div>
+</aside>
+<main id="main">
+  <header id="head">
+    <div class="trow"><input id="title" spellcheck="false" title="协作室名称"><span id="where"></span><button id="minutes" class="small" title="打开旁听成员写的记录文件">打开记录</button><button id="clear" class="small" title="清空发言记录，成员从头开始">清空记录</button></div>
+    <textarea id="topic" rows="1" placeholder="议题或项目说明：大家围绕什么讨论、目标是什么（所有成员都会看到）"></textarea>
+  </header>
+  <div id="log"></div>
+  <div id="bottom">
+    <div id="toRow"></div>
+    <textarea id="input" placeholder="发给协作室…（Enter 发送，Shift+Enter 换行；讨论进行中发送的消息会插进讨论里）"></textarea>
+    <div id="row"><span id="status"></span><button id="summary" class="small" title="让主持人（或第一个成员）总结">请总结</button><button id="send" class="main">发送</button></div>
+  </div>
+</main>
+<div id="modal" hidden><div id="dialog"></div></div>`;
+
+const logEl = $("log");
+const input = $("input");
+function nearBottom() { return logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 80; }
+logEl.addEventListener("scroll", () => { follow = nearBottom(); });
+const scroll = () => { if (follow) logEl.scrollTop = logEl.scrollHeight; };
+
+const member = id => room && room.members.find(m => m.id === id);
+const colorOf = id => { const i = room ? room.members.findIndex(m => m.id === id) : -1; return i < 0 ? "#888" : COLORS[i % COLORS.length]; };
+const providerName = pid => (providers.find(p => p.id === pid) || {}).name || pid;
+function modelLabel(m) {
+  const list = (models[m.provider] || {}).models || [];
+  const id = m.model || (models[m.provider] || {}).selected || "";
+  const item = list.find(x => x.id === id);
+  return item ? item.name : id;
+}
+function memberLine(m) { const ml = modelLabel(m); return providerName(m.provider) + (ml ? " · " + ml : ""); }
+
+// ---------- side ----------
+
+function drawRooms() {
+  const box = $("rooms"); box.textContent = "";
+  if (!rooms.length) { box.innerHTML = `<div class="hint">还没有协作室，点“新建”。</div>`; return; }
+  for (const r of rooms) {
+    const row = document.createElement("div"); row.className = "roomItem" + (room && r.id === room.id ? " on" : "");
+    const t = document.createElement("div"); t.className = "rtitle"; t.textContent = r.title;
+    const sub = document.createElement("div"); sub.className = "rsub"; sub.textContent = r.members.map(m => m.name).join("、") || "没有成员";
+    const del = document.createElement("button"); del.className = "x"; del.textContent = "×"; del.title = "删除协作室";
+    del.onclick = e => { e.stopPropagation(); vs.postMessage({ type: "deleteRoom", id: r.id, title: r.title }); };
+    row.append(t, sub, del);
+    row.onclick = () => vs.postMessage({ type: "openRoom", id: r.id });
+    box.append(row);
+  }
+}
+
+function drawMembers() {
+  const box = $("members"); box.textContent = "";
+  $("addMember").disabled = !room;
+  if (!room) return;
+  if (!room.members.length) box.innerHTML = `<div class="hint">点“添加”拉 AI 进来，可以来自不同厂商，也可以同一家开好几个。</div>`;
+  room.members.forEach((m, i) => {
+    const card = document.createElement("div"); card.className = "mcard"; card.style.borderLeftColor = colorOf(m.id);
+    card.innerHTML = `<div class="mname"></div><div class="mline"></div>`;
+    card.querySelector(".mname").textContent = m.name + (m.title ? `　${m.title}` : "");
+    if (m.watch) { const t = document.createElement("span"); t.className = "wtag"; t.textContent = "旁听"; t.title = "不参与轮流发言；每个成员说完后，它都能看到这段时间里的全部发言和操作"; card.querySelector(".mname").append(t); }
+    card.querySelector(".mline").textContent = memberLine(m);
+    card.title = m.role || "";
+    const tools = document.createElement("div"); tools.className = "mtools";
+    const btn = (label, title, fn) => { const b = document.createElement("button"); b.textContent = label; b.title = title; b.onclick = e => { e.stopPropagation(); fn(); }; tools.append(b); };
+    if (i > 0) btn("↑", "往前排", () => move(i, -1));
+    if (i < room.members.length - 1) btn("↓", "往后排", () => move(i, 1));
+    btn("×", "移出协作室", () => saveMembers(room.members.filter(x => x.id !== m.id)));
+    card.append(tools);
+    card.onclick = () => editMember(m);
+    box.append(card);
+  });
+}
+
+function move(i, d) {
+  const list = room.members.slice(); const [m] = list.splice(i, 1); list.splice(i + d, 0, m); saveMembers(list);
+}
+function saveMembers(list) {
+  if (busy) return showError("讨论进行中，停下来再改成员。");
+  vs.postMessage({ type: "updateRoom", changes: { members: list } });
+}
+
+function drawSettings() {
+  const off = !room;
+  for (const id of ["order", "rounds", "title", "topic", "clear", "minutes", "input", "send", "summary"]) $(id).disabled = off;
+  if (room) { $("order").value = room.settings.order; $("rounds").value = String(room.settings.rounds); }
+  $("permission").value = permission;
+  $("title").value = room ? room.title : "";
+  $("topic").value = room ? room.topic : "";
+  fitTopic();
+  $("where").textContent = room ? "📁 " + (room.cwd || folder).split("/").filter(Boolean).slice(-2).join("/") : "";
+  $("where").title = room ? room.cwd || folder : "";
+}
+
+// ---------- recipients ----------
+
+function drawTo() {
+  const box = $("toRow"); box.textContent = "";
+  if (!room || !room.members.length) return;
+  to = to.filter(id => member(id));
+  const chip = (label, on, fn, color) => {
+    const c = document.createElement("button"); c.className = "to" + (on ? " on" : ""); c.textContent = label; c.onclick = fn;
+    if (color) c.style.setProperty("--c", color);
+    box.append(c);
+  };
+  const lab = document.createElement("span"); lab.className = "tolabel"; lab.textContent = "发给"; box.append(lab);
+  chip("全体", !to.length, () => { to = []; drawTo(); });
+  for (const m of room.members) chip("@" + m.name, to.includes(m.id), () => {
+    to = to.includes(m.id) ? to.filter(x => x !== m.id) : [...to, m.id]; drawTo();
+  }, colorOf(m.id));
+  if (to.length) { const n = document.createElement("span"); n.className = "tonote"; n.textContent = "只有点到的成员回应，一轮"; box.append(n); }
+}
+
+// ---------- the record ----------
+
+function drawEmpty() {
+  logEl.innerHTML = room
+    ? `<div class="empty">${room.members.length ? "发一条消息开始讨论。<br>每个成员依次（或同时）发言，能看到彼此说的话；<br>一轮里没人有新内容，讨论就自动结束。<br>标着“旁听”的成员不发言，全程看着每个人说了什么、做了什么。" : "先在左边添加成员。"}</div>`
+    : `<div class="empty">新建一个协作室，拉几个 AI 进来，<br>围绕一个议题或项目讨论、规划、分工。</div>`;
+}
+
+function head(m, e) {
+  const h = document.createElement("div"); h.className = "who";
+  const name = document.createElement("b"); name.textContent = m ? m.name : e.name; name.style.color = m ? colorOf(m.id) : "";
+  h.append(name);
+  const bits = [];
+  if (m && m.title) bits.push(m.title);
+  if (e && e.provider) bits.push(providerName(e.provider) + (e.model ? " · " + e.model : ""));
+  else if (m) bits.push(memberLine(m));
+  if (bits.length) { const s = document.createElement("span"); s.textContent = "　" + bits.join("　"); h.append(s); }
+  return h;
+}
+
+function toNames(list) { return (list || []).map(id => (member(id) || {}).name || id).join("、"); }
+
+function drawEntry(e) {
+  const empty = logEl.querySelector(".empty"); if (empty) empty.remove();
+  if (e.kind === "note") {
+    const n = document.createElement("div"); n.className = "note"; n.textContent = e.text; logEl.append(n); return n;
+  }
+  if (e.from === "user") {
+    const d = document.createElement("div"); d.className = "msg user";
+    if (e.to && e.to.length) { const t = document.createElement("div"); t.className = "who"; t.textContent = "→ " + toNames(e.to); d.append(t); }
+    const b = document.createElement("div"); b.className = "body"; b.innerHTML = markdown(e.text); d.append(b);
+    logEl.append(d); return d;
+  }
+  const m = member(e.from);
+  const d = document.createElement("div"); d.className = "msg ai" + (e.kind === "minutes" ? " minutes" : ""); d.style.borderLeftColor = colorOf(e.from);
+  d.append(head(m, e));
+  if (e.kind === "minutes") { const t = document.createElement("span"); t.className = "wtag"; t.textContent = "记录"; d.firstChild.append(t); }
+  if (e.tools && e.tools.length) {
+    const t = document.createElement("details"); t.className = "used";
+    t.innerHTML = `<summary>用了 ${e.tools.length} 个工具</summary>`;
+    for (const x of e.tools) { const r = document.createElement("div"); r.className = "useditem" + (x.error ? " err" : ""); r.textContent = `${x.name}  ${x.brief || ""}`; t.append(r); }
+    d.append(t);
+  }
+  const b = document.createElement("div"); b.className = "body"; b.innerHTML = markdown(e.text); d.append(b);
+  logEl.append(d); return d;
+}
+
+function drawLog() {
+  logEl.textContent = ""; live = {};
+  if (!entries.length) drawEmpty(); else entries.forEach(drawEntry);
+  follow = true; scroll();
+}
+
+// ---------- a discussion as it happens ----------
+
+function bubble(mid) {
+  if (live[mid]) return live[mid];
+  const empty = logEl.querySelector(".empty"); if (empty) empty.remove();
+  const m = member(mid);
+  const el = document.createElement("div"); el.className = "msg ai live"; el.style.borderLeftColor = colorOf(mid);
+  el.append(head(m));
+  const box = document.createElement("div"); box.className = "lbox";
+  const tools = document.createElement("details"); tools.className = "used"; tools.hidden = true; tools.innerHTML = "<summary></summary>";
+  const text = document.createElement("div"); text.className = "body";
+  const dots = document.createElement("div"); dots.className = "typing"; dots.textContent = "正在思考…";
+  box.append(tools, text, dots); el.append(box);
+  logEl.append(el);
+  const r = live[mid] = { el, box, tools, text, dots, raw: "", toolCards: {}, count: 0, parts: [] };
+  scroll(); return r;
+}
+
+function onEvent(e) {
+  if (e.type === "said") {
+    entries.push(e.entry);
+    const r = e.entry.from !== "user" && live[e.entry.from];
+    if (r) {        // the bubble already shows it: keep its tool cards, settle the text
+      r.text.innerHTML = markdown(e.entry.text); r.dots.remove(); r.el.classList.remove("live");
+      if (e.entry.model) r.el.replaceChild(head(member(e.entry.from), e.entry), r.el.firstChild);
+      if (e.entry.kind === "minutes") { r.el.classList.add("minutes"); const t = document.createElement("span"); t.className = "wtag"; t.textContent = "记录"; r.el.firstChild.append(t); }
+      delete live[e.entry.from];
+    } else drawEntry(e.entry);
+    scroll(); return;
+  }
+  if (e.type === "round") { status = e.of > 1 ? `第 ${e.n}/${e.of} 轮` : ""; drawStatus(); return; }
+  if (e.type === "turn") { const r = bubble(e.member); r.dots.textContent = e.watch ? "正在看大家刚才做了什么…" : "正在思考…"; drawStatus(); return; }
+  if (e.type === "text") {
+    const r = bubble(e.member); r.raw += e.text;
+    r.text.innerHTML = markdown(r.raw); r.dots.textContent = "正在输入…"; scroll(); return;
+  }
+  if (e.type === "step") {
+    const r = bubble(e.member);
+    if (e.kind === "tool_start") {
+      r.count++; r.tools.hidden = false; r.tools.querySelector("summary").textContent = `用了 ${r.count} 个工具`;
+      const card = document.createElement("div"); r.tools.append(card);
+      r.toolCards[e.id] = { card, p: { name: e.name, input: e.input, done: false } };
+      drawTool(card, r.toolCards[e.id].p);
+      r.dots.textContent = `正在用 ${e.name}…`;
+    } else if (e.kind === "tool_end" && r.toolCards[e.id]) {
+      const t = r.toolCards[e.id]; Object.assign(t.p, { output: e.output, error: e.error, patch: e.patch, done: true }); drawTool(t.card, t.p);
+    } else if (e.kind === "retry") r.dots.textContent = `服务繁忙，正在重试（${e.attempt}/${e.max}）…`;
+    scroll(); return;
+  }
+  if (e.type === "permission") { const r = bubble(e.member); r.dots.textContent = "等你确认…"; addPermission(r, e); return; }
+  if (e.type === "pass") {
+    const r = live[e.member];
+    if (r) { r.el.remove(); delete live[e.member]; }
+    drawStatus();
+    if (e.quiet) return;
+    const n = document.createElement("div"); n.className = "note"; n.textContent = `${(member(e.member) || {}).name || "成员"} 没有补充`; logEl.append(n); scroll(); return;
+  }
+  if (e.type === "member_error") {
+    const r = live[e.member];
+    if (r) { r.dots.remove(); r.el.classList.remove("live"); delete live[e.member]; }
+    const n = document.createElement("div"); n.className = "note err"; n.textContent = `${(member(e.member) || {}).name || "成员"} 这次没能发言：${e.detail}`; logEl.append(n); scroll(); return;
+  }
+  if (e.type === "checkpoint") { addChanges({ box: logEl }, e); return; }
+  if (e.type === "done") {
+    for (const r of Object.values(live)) { r.dots.remove(); r.el.classList.remove("live"); }
+    live = {}; dropPending();
+    status = e.status === "stopped" ? "已停止" : e.status === "failed" ? "出错：" + (e.detail || "") : "";
+    drawStatus();
+  }
+}
+
+function drawStatus() {
+  const speaking = Object.keys(live).map(id => (member(id) || {}).name).filter(Boolean);
+  $("status").textContent = [status, speaking.length ? speaking.join("、") + " 正在发言" : ""].filter(Boolean).join(" · ");
+}
+
+function setBusy(on) {
+  busy = on;
+  $("send").textContent = on ? "插话" : "发送";
+  $("send").title = on ? "讨论进行中：这条消息会插进讨论，成员下次发言时看到" : "发送";
+  $("stop") && $("stop").remove();
+  if (on) { const s = document.createElement("button"); s.id = "stop"; s.textContent = "停止"; s.onclick = () => vs.postMessage({ type: "stop" }); $("row").append(s); }
+  $("summary").disabled = on || !room;
+  if (!on) drawStatus();
+}
+
+function send(text) {
+  text = (text ?? input.value).trim();
+  if (!text || !room) return;
+  vs.postMessage({ type: "send", text, to });
+  if (text === input.value.trim()) input.value = "";
+  follow = true;
+}
+
+// ---------- dialogs ----------
+
+function showError(text) {
+  const n = document.createElement("div"); n.className = "note err"; n.textContent = text; logEl.append(n); follow = true; scroll();
+}
+
+function dialog(title, body, buttons) {
+  const d = $("dialog"); d.textContent = "";
+  const h = document.createElement("h3"); h.textContent = title; d.append(h, body);
+  const row = document.createElement("div"); row.className = "drow";
+  for (const [label, cls, fn] of buttons) { const b = document.createElement("button"); b.textContent = label; if (cls) b.className = cls; b.onclick = fn; row.append(b); }
+  d.append(row); $("modal").hidden = false;
+}
+const closeDialog = () => { $("modal").hidden = true; };
+$("modal").onclick = e => { if (e.target.id === "modal") closeDialog(); };
+
+function field(label, el) { const l = document.createElement("label"); l.className = "field"; l.textContent = label; l.append(el); return l; }
+function select(options, value) {
+  const s = document.createElement("select");
+  for (const [v, t] of options) { const o = document.createElement("option"); o.value = v; o.textContent = t; s.append(o); }
+  if (value !== undefined) s.value = value;
+  return s;
+}
+
+function newRoom() {
+  const body = document.createElement("div");
+  const title = document.createElement("input"); title.placeholder = "比如：重构登录模块";
+  const topic = document.createElement("textarea"); topic.rows = 4; topic.placeholder = "议题或项目说明（可以之后再改）";
+  body.append(field("名称", title), field("议题", topic));
+  const where = document.createElement("div"); where.className = "hint"; where.textContent = "工作目录：" + folder; body.append(where);
+  dialog("新建协作室", body, [["取消", "", closeDialog], ["创建", "main", () => {
+    vs.postMessage({ type: "newRoom", title: title.value, topic: topic.value }); closeDialog();
+  }]]);
+  title.focus();
+}
+
+function editMember(m) {
+  if (busy) return showError("讨论进行中，停下来再改成员。");
+  const isNew = !m;
+  m = m ? { ...m } : { provider: (providers.find(p => p.ready) || providers[0] || {}).id, name: "", title: "", role: "" };
+  const body = document.createElement("div");
+  const name = document.createElement("input"); name.value = m.name; name.placeholder = "在讨论里叫什么，比如：老张、GLM-A";
+  const prov = select(providers.map(p => [p.id, p.name + (p.ready ? "" : "（未连接）")]), m.provider);
+  const model = document.createElement("select");
+  const effort = document.createElement("select");
+  const effortField = field("思考力度", effort);
+  const fillModels = keep => {
+    const info = models[prov.value] || {}; model.textContent = "";
+    const list = info.models || [];
+    for (const x of list) { const o = document.createElement("option"); o.value = x.id; o.textContent = x.name + (x.note ? `（${x.note}）` : ""); model.append(o); }
+    if (!list.length) { const o = document.createElement("option"); o.value = ""; o.textContent = "由该连接决定"; model.append(o); }
+    model.value = keep && list.some(x => x.id === m.model) ? m.model : (info.selected || (list[0] || {}).id || "");
+    fillEfforts(keep);
+  };
+  const fillEfforts = keep => {
+    const info = models[prov.value] || {};
+    const item = (info.models || []).find(x => x.id === model.value);
+    const list = item ? item.efforts || [] : [];
+    effort.textContent = "";
+    for (const x of list) { const o = document.createElement("option"); o.value = x; o.textContent = EFFORT_NAMES[x] || x; effort.append(o); }
+    effortField.hidden = !list.length;
+    effort.value = keep && list.includes(m.effort) ? m.effort : list.includes(info.shown_effort) ? info.shown_effort : list[0] || "";
+  };
+  prov.onchange = () => fillModels(false);
+  model.onchange = () => fillEfforts(false);
+  fillModels(true);
+  const tpl = select([["", "选一个角色模板…"], ...roles.map(r => [r.id, r.name]), ["__new", "＋ 新建角色模板…"]], "");
+  const title = document.createElement("input"); title.value = m.title || ""; title.placeholder = "角色名，比如：架构师（可留空）";
+  const role = document.createElement("textarea"); role.rows = 4; role.value = m.role || ""; role.placeholder = "这个成员负责什么、站在什么立场、说话风格……成员只会看到这里写的描述";
+  tpl.onchange = () => {
+    if (tpl.value === "__new") { tpl.value = ""; return editRole(null, () => editMember(m)); }
+    const r = roles.find(x => x.id === tpl.value); if (r) { title.value = r.name; role.value = r.text; }
+  };
+  const watch = document.createElement("label"); watch.className = "check";
+  const watchBox = document.createElement("input"); watchBox.type = "checkbox"; watchBox.checked = !!m.watch;
+  const watchText = document.createElement("span");
+  watchText.innerHTML = "<b>旁听记录</b>：不参与轮流发言。每个成员说完、或你发消息后，它都会收到这段时间里的全部内容——每个人说的话、运行的命令、读写和编辑的文件、工具的输入和输出——按它的角色描述来记录。它只读，不改文件；写的记录显示在这里，并追加到记录文件。@ 它可以直接提问。";
+  watch.append(watchBox, watchText);
+  const saveTpl = document.createElement("button"); saveTpl.className = "link"; saveTpl.textContent = "把这个角色存为模板";
+  saveTpl.onclick = () => {
+    if (!title.value.trim()) return title.focus();
+    const same = roles.find(r => r.name === title.value.trim());
+    vs.postMessage({ type: "saveRole", role: { id: same && same.id, name: title.value, text: role.value } });
+    saveTpl.textContent = same ? "已更新模板" : "已存为模板";
+  };
+  body.append(field("名字", name), field("连接", prov), field("模型", model), effortField,
+              field("角色模板", tpl), field("角色", title), field("角色描述", role), saveTpl, watch);
+  const isLocal = pid => !!(providers.find(p => p.id === pid) || {}).local;
+  const warn = document.createElement("div"); warn.className = "hint warn"; body.append(warn);
+  const checkLocal = () => {
+    warn.textContent = isLocal(prov.value) && room.members.some(x => x.id !== m.id && isLocal(x.provider))
+      ? "已经有一个本地模型成员了。本地模型只能轮流加载，内存紧张时会很慢。" : "";
+  };
+  prov.addEventListener("change", checkLocal); checkLocal();
+  dialog(isNew ? "添加成员" : `编辑成员：${m.name}`, body, [["取消", "", closeDialog], [isNew ? "添加" : "保存", "main", () => {
+    const next = { ...m, name: name.value.trim(), provider: prov.value, model: model.value, effort: effortField.hidden ? "" : effort.value, title: title.value.trim(), role: role.value.trim(), watch: watchBox.checked };
+    saveMembers(isNew ? [...room.members, next] : room.members.map(x => x.id === m.id ? next : x));
+    closeDialog();
+  }]]);
+  name.focus();
+}
+
+function editRole(r, back) {
+  const body = document.createElement("div");
+  const name = document.createElement("input"); name.value = r ? r.name : ""; name.placeholder = "比如：安全专家";
+  const text = document.createElement("textarea"); text.rows = 6; text.value = r ? r.text : ""; text.placeholder = "这个角色负责什么、立场、关注点、说话风格……";
+  body.append(field("名称", name), field("描述", text));
+  dialog(r ? "编辑角色模板" : "新建角色模板", body, [["取消", "", () => back ? back() : closeDialog()], ["保存", "main", () => {
+    if (!name.value.trim()) return name.focus();
+    vs.postMessage({ type: "saveRole", role: { id: r && r.id, name: name.value, text: text.value } });
+    pendingBack = back || manageRoles;
+  }]]);
+  name.focus();
+}
+let pendingBack = null;
+
+function manageRoles() {
+  const body = document.createElement("div"); body.className = "rolelist";
+  if (!roles.length) body.innerHTML = `<div class="hint">没有模板了。新建一个吧。</div>`;
+  for (const r of roles) {
+    const row = document.createElement("div"); row.className = "rolerow";
+    const t = document.createElement("div"); t.innerHTML = `<b></b><div class="hint"></div>`;
+    t.querySelector("b").textContent = r.name; t.querySelector(".hint").textContent = r.text;
+    const edit = document.createElement("button"); edit.className = "small"; edit.textContent = "编辑"; edit.onclick = () => editRole(r);
+    const del = document.createElement("button"); del.className = "small"; del.textContent = "删除";
+    del.onclick = () => { pendingBack = manageRoles; vs.postMessage({ type: "deleteRole", id: r.id, name: r.name }); };
+    row.append(t, edit, del); body.append(row);
+  }
+  dialog("角色模板", body, [["新建模板", "", () => editRole(null)], ["关闭", "main", closeDialog]]);
+}
+
+// ---------- wiring ----------
+
+$("newRoom").onclick = newRoom;
+$("addMember").onclick = () => room && editMember(null);
+$("roles").onclick = manageRoles;
+$("connections").onclick = () => vs.postMessage({ type: "connections" });
+$("minutes").onclick = () => room && vs.postMessage({ type: "openMinutes" });
+$("clear").onclick = () => vs.postMessage({ type: "clearRoom" });
+$("order").onchange = e => vs.postMessage({ type: "updateRoom", changes: { settings: { order: e.target.value } } });
+$("rounds").onchange = e => vs.postMessage({ type: "updateRoom", changes: { settings: { rounds: +e.target.value } } });
+$("permission").onchange = e => vs.postMessage({ type: "permission", mode: e.target.value });
+$("title").onchange = e => vs.postMessage({ type: "updateRoom", changes: { title: e.target.value } });
+const fitTopic = () => { const t = $("topic"); t.style.height = "auto"; t.style.height = Math.min(160, t.scrollHeight + 2) + "px"; };
+$("topic").oninput = fitTopic;
+$("topic").onchange = e => vs.postMessage({ type: "updateRoom", changes: { topic: e.target.value } });
+$("send").onclick = () => send();
+$("summary").onclick = () => {
+  if (!room || !room.members.length) return;
+  const lead = room.members.find(m => /主持/.test(m.title || "")) || room.members[0];
+  to = [lead.id]; drawTo(); send(SUMMARY); to = []; drawTo();
+};
+input.addEventListener("keydown", e => {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
+});
+document.addEventListener("click", e => {
+  const b = e.target.closest && e.target.closest("button.copy");
+  if (!b) return;
+  const code = b.closest(".code");
+  vs.postMessage({ type: "copy", text: b.dataset.text !== undefined ? b.dataset.text : code.querySelector("code").textContent });
+  b.textContent = "已复制"; setTimeout(() => { b.textContent = "复制"; }, 1200);
+});
+
+function drawAll() { drawRooms(); drawMembers(); drawSettings(); drawTo(); }
+
+window.addEventListener("message", ({ data: m }) => {
+  if (m.type === "init") {
+    rooms = m.rooms || []; roles = m.roles || []; providers = m.providers || []; models = m.models || {};
+    permission = m.permission; folder = m.folder; drawAll(); setBusy(m.busy);
+    if (!room) drawEmpty();
+  } else if (m.type === "rooms") { rooms = m.items; drawRooms(); }
+  else if (m.type === "roles") {
+    roles = m.items;
+    if (pendingBack) { const b = pendingBack; pendingBack = null; b(); }
+  }
+  else if (m.type === "room") { room = m.room; entries = m.log || []; to = []; status = ""; drawAll(); drawLog(); drawStatus(); }
+  else if (m.type === "roomInfo") { room = m.room; drawAll(); }
+  else if (m.type === "event") onEvent(m.event);
+  else if (m.type === "busy") setBusy(m.on);
+  else if (m.type === "permission") { permission = m.mode; $("permission").value = m.mode; }
+  else if (m.type === "undone") {
+    const card = document.querySelector(`.changes[data-card="${CSS.escape(String(m.card))}"]`);
+    if (card) for (const row of card.querySelectorAll(".cfile")) if ((m.paths || []).includes(row.dataset.path)) row.classList.add("undone");
+  }
+  else if (m.type === "error") showError(m.text);
+});
+drawAll(); drawEmpty();
+vs.postMessage({ type: "ready" });

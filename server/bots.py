@@ -24,6 +24,7 @@ import numpy as np
 
 import agent_core
 import events
+import model_choice
 import providers
 import sessions
 import shared
@@ -238,7 +239,11 @@ class Bot:
             self.manager.changed_sessions()
             return self.send(chat, "好的，开始新对话。")
         if text in ("/start", "/help"):
-            return self.send(chat, "发文字、图片、文件或语音给我就行。\n/new 开始新对话，/stop 停止当前任务。")
+            return self.send(chat, "发文字、图片、文件或语音给我就行。\n/new 开始新对话，/stop 停止当前任务，"
+                                   "/model 看或换 AI 和模型（如 /model glm-5.3）。")
+        m = re.fullmatch(r"/model(?:@\w+)?(?:\s+(.+))?", text, re.S)
+        if m:
+            return self.send(chat, self.manager.model_command(m.group(1) or ""))
         notes = []
         prefix = ""
         for kind, name, fetch in attachments:
@@ -590,7 +595,8 @@ KINDS = {"telegram": TelegramBot, "feishu": FeishuBot}
 
 
 class Manager:
-    def __init__(self, claude_cfg, transcriber, log, on_busy, on_sessions):
+    def __init__(self, claude_cfg, transcriber, log, on_busy, on_sessions, on_switch=None):
+        self.on_switch = on_switch or providers.set_current   # the app's switch also tells the window
         self.store = Store()
         self.workdir = os.path.expanduser(claude_cfg["workdir"])
         self.add_dirs = claude_cfg.get("add_dirs", [])
@@ -601,6 +607,64 @@ class Manager:
         self.running = {}
         self._count = 0
         self._lock = threading.Lock()
+
+    def model_command(self, arg):
+        """/model: what's in use and what can be picked. /model [AI] [model] [effort], in any order and
+        any case, "glm 5.3" as good as "glm-5.3". Takes effect from the next message."""
+        listing = model_choice.listing()
+        ready = [i["id"] for i in providers.statuses()["items"] if i["ready"]]
+        def flat(x):
+            return re.sub(r"[^a-z0-9.]", "", x.lower())
+        def now():
+            pid = providers.current()
+            m = listing[pid]
+            line = f"现在用：{providers.PROVIDERS[pid]['name']}"
+            if m["selected"]:
+                line += f" · {m['selected']}" + (f" · {m['shown_effort']}" if m["shown_effort"] else "")
+            return line
+        words = arg.split()
+        if not words:
+            out = [now(), "", "可以换成："]
+            for pid in ready:
+                ids = [i["id"] for i in listing[pid]["models"]]
+                out.append(f"{providers.PROVIDERS[pid]['name']}：{'、'.join(ids) if ids else '（默认模型）'}")
+            out += ["", "例：/model glm-5.3　/model 智谱 glm-5.3 high　/model claude　/model max（只改思考强度）"]
+            return "\n".join(out)
+        names = {flat(k): pid for pid, p in providers.PROVIDERS.items() for k in (pid, p["name"])}
+        names.update({"智谱": "zcode", "glm": "zcode", "gpt": "chatgpt", "codex": "chatgpt"})
+        effort = next((w.lower() for w in words if w.lower() in model_choice.EFFORTS), None)
+        words = [w for w in words if w.lower() not in model_choice.EFFORTS]
+        def find(p, want):
+            return next((i["id"] for i in listing[p]["models"] if flat(i["id"]) == want), None)
+        pid = model = None
+        if words:   # the whole thing as a model name first: "glm 5.3"
+            for p in [providers.current()] + [p for p in ready if p != providers.current()]:
+                model = find(p, flat("".join(words)))
+                if model:
+                    pid = p
+                    break
+        if words and not model:
+            if flat(words[0]) not in names:
+                return f"没找到 {' '.join(words)}。发 /model 看能选哪些。"
+            pid = names[flat(words[0])]
+            if words[1:]:
+                model = find(pid, flat("".join(words[1:])))
+                if not model:
+                    return f"{providers.PROVIDERS[pid]['name']} 没有模型 {' '.join(words[1:])}。发 /model 看能选哪些。"
+        pid = pid or providers.current()
+        if pid not in ready:
+            return f"{providers.PROVIDERS[pid]['name']} 还没设置好（没登录或没填 key），请先在电脑上的连接设置里弄好。"
+        if effort and effort not in (next((i for i in listing[pid]["models"] if i["id"] == (model or listing[pid]["selected"])), {})
+                                     .get("efforts") or model_choice.EFFORTS):
+            return f"这个模型不能选思考强度 {effort}。"
+        if pid != providers.current():
+            self.on_switch(pid)
+        if model or effort:
+            m = listing[pid]
+            model_choice.set_choice(pid, model or m["model"], effort or (None if model else m["effort"]))
+            listing.update(model_choice.listing())
+        self.log(f"[bots] /model → {pid} {model or ''} {effort or ''}".rstrip())
+        return "好的。" + now() + "（从下一条消息开始）"
 
     def start(self):
         for cfg in self.store.bots():
