@@ -413,7 +413,7 @@ def watch_system_prompt(room, me):
 ## 你的工作方式
 1. 你不参与轮流发言。每当有成员说完一段、或者用户发了消息，你都会收到这段时间里的全部材料：每个人说的话，以及他们做的每一个操作（运行的命令、读写和编辑的文件、调用的工具，连同输入和输出），按发生的顺序排列。
 2. 按你的角色要求处理这些材料。角色没有别的要求时，就忠实记录：谁、什么时候、说了什么、做了什么、结果如何。不要编造材料里没有的内容，不要漏掉操作；材料里标明被截断的地方照实注明。
-3. 你写的内容会原样追加到记录文件 {minutes_path(room['id'])}，并显示在协作室里。其他成员不会自动收到，需要时他们会去读这个文件。
+3. 你写的内容会原样追加到记录文件 {minutes_path(room['id'])}，在协作室里折叠显示，不算发言，其他成员不会自动收到，需要时他们会去读这个文件。直接写记录本身，不要写“记录一条”之类的开场白。
 4. 如果这批材料里没有任何需要记录的内容，只回复 [PASS] 这一个词。
 5. 用户 @ 你提问时，根据你看到的全部内容直接回答。
 6. 你是只读的，不要修改项目文件。需要核对时可以读取文件；所有操作的完整原始记录在 {activity_path(room['id'])}（每行一条 JSON，字段 aseq 是编号）。""")
@@ -594,14 +594,14 @@ class Discussion:
                 break
         return "ok"
 
-    def _agent(self, me, permission, system, on_text):
+    def _agent(self, me, permission, system, on_text, asks=True):
         import agent_core          # here, so the rest of this module needs no CLI
         mid = me["id"]
         return agent_core.Agent(
             me["provider"], self.cwd, permission, system=system, session=me.get("session"),
             add_dirs=[_dir(self.rid)], model=me.get("model") or None, effort=me.get("effort") or None,
             on_text=on_text, on_step=lambda s: self.out({"type": "step", "member": mid, **s}),
-            on_permission=(lambda q: self.ask(mid, q)) if self.ask else None,
+            on_permission=(lambda q: self.ask(mid, q)) if self.ask and asks else None,
             on_session=lambda s: set_member(self.rid, mid, session=s, fork=False), fork=bool(me.get("fork")),
             on_log=lambda m: self.log(f"[room {me['name']}] {m}"), may_schedule=False)
 
@@ -695,12 +695,13 @@ class Discussion:
             return
         last = entries[-1]["aseq"] if entries else me.get("watched", 0)
         if not retried:
-            self.out({"type": "turn", "member": mid, "watch": True})
+            self.out({"type": "turn", "member": mid, "watch": not answer})   # asked, it answers like anyone
         said = []
         def on_text(t):
             said.append(t)
             self.out({"type": "text", "member": mid, "text": t})
-        agent = self._agent(me, "plan", watch_system_prompt(room, me), on_text)   # it watches; it doesn't touch
+        # it watches and doesn't touch; nothing it does may wait for an answer, or the room would wait with it
+        agent = self._agent(me, "plan", watch_system_prompt(room, me), on_text, asks=False)
         status, detail = self._go(me, agent, watch_prompt(room, me, entries, answer))
         if status == "no_conversation" and not retried:
             set_member(self.rid, mid, session=None)

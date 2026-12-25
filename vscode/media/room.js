@@ -257,6 +257,9 @@ const SUMMARY = "请总结到目前为止的讨论：达成的共识、仍有的
 let rooms = [], roles = [], providers = [], models = {}, room = null, entries = [], busy = false, permission = "auto", folder = "";
 let to = [];            // member ids the next message is for; empty is everyone
 let live = {};          // member id -> the bubble being written
+let watching = new Set();   // watching members at work: they don't speak, so they get no bubble
+/** New things go above whoever is still speaking, so what's being written stays at the bottom. */
+function place(el) { const speaking = logEl.querySelector(".msg.live"); if (speaking) logEl.insertBefore(el, speaking); else logEl.append(el); }
 let follow = true, status = "", cardSeq = 0;
 const app = $("app");
 app.innerHTML = `
@@ -409,18 +412,25 @@ function toNames(list) { return (list || []).map(id => (member(id) || {}).name |
 function drawEntry(e) {
   const empty = logEl.querySelector(".empty"); if (empty) empty.remove();
   if (e.kind === "note") {
-    const n = document.createElement("div"); n.className = "note"; n.textContent = e.text; logEl.append(n); return n;
+    const n = document.createElement("div"); n.className = "note"; n.textContent = e.text; place(n); return n;
   }
   if (e.from === "user") {
     const d = document.createElement("div"); d.className = "msg user";
     if (e.to && e.to.length) { const t = document.createElement("div"); t.className = "who"; t.textContent = "→ " + toNames(e.to); d.append(t); }
     const b = document.createElement("div"); b.className = "body"; b.innerHTML = markdown(e.text); d.append(b);
-    logEl.append(d); return d;
+    place(d); return d;
+  }
+  if (e.kind === "minutes") {    // a recorder's notes: not something said, folded until wanted
+    const d = document.createElement("details"); d.className = "minutesLine"; d.style.borderLeftColor = colorOf(e.from);
+    const sum = document.createElement("summary");
+    const who = document.createElement("b"); who.textContent = (member(e.from) || {}).name || e.name; who.style.color = colorOf(e.from);
+    sum.append(who, document.createTextNode(" 记了一条记录"));
+    const b = document.createElement("div"); b.className = "body"; b.innerHTML = markdown(e.text);
+    d.append(sum, b); place(d); return d;
   }
   const m = member(e.from);
-  const d = document.createElement("div"); d.className = "msg ai" + (e.kind === "minutes" ? " minutes" : ""); d.style.borderLeftColor = colorOf(e.from);
+  const d = document.createElement("div"); d.className = "msg ai"; d.style.borderLeftColor = colorOf(e.from);
   d.append(head(m, e));
-  if (e.kind === "minutes") { const t = document.createElement("span"); t.className = "wtag"; t.textContent = "记录"; d.firstChild.append(t); }
   if (e.tools && e.tools.length) {
     const t = document.createElement("details"); t.className = "used";
     t.innerHTML = `<summary>用了 ${e.tools.length} 个工具</summary>`;
@@ -428,7 +438,7 @@ function drawEntry(e) {
     d.append(t);
   }
   const b = document.createElement("div"); b.className = "body"; b.innerHTML = markdown(e.text); d.append(b);
-  logEl.append(d); return d;
+  place(d); return d;
 }
 
 function drawLog() {
@@ -458,17 +468,19 @@ function bubble(mid) {
 function onEvent(e) {
   if (e.type === "said") {
     entries.push(e.entry);
+    if (e.entry.kind === "minutes") { watching.delete(e.entry.from); drawEntry(e.entry); drawStatus(); scroll(); return; }
     const r = e.entry.from !== "user" && live[e.entry.from];
     if (r) {        // the bubble already shows it: keep its tool cards, settle the text
       r.text.innerHTML = markdown(e.entry.text); r.dots.remove(); r.el.classList.remove("live");
       if (e.entry.model) r.el.replaceChild(head(member(e.entry.from), e.entry), r.el.firstChild);
-      if (e.entry.kind === "minutes") { r.el.classList.add("minutes"); const t = document.createElement("span"); t.className = "wtag"; t.textContent = "记录"; r.el.firstChild.append(t); }
       delete live[e.entry.from];
     } else drawEntry(e.entry);
     scroll(); return;
   }
   if (e.type === "round") { status = e.of > 1 ? `第 ${e.n}/${e.of} 轮` : ""; drawStatus(); return; }
-  if (e.type === "turn") { const r = bubble(e.member); r.dots.textContent = e.watch ? "正在看大家刚才做了什么…" : "正在思考…"; drawStatus(); return; }
+  if (e.type === "turn" && e.watch) { watching.add(e.member); drawStatus(); return; }
+  if (e.type === "turn") { const r = bubble(e.member); r.dots.textContent = "正在思考…"; drawStatus(); return; }
+  if ((e.type === "text" || e.type === "step") && watching.has(e.member)) return;   // its notes arrive whole, folded
   if (e.type === "text") {
     const r = bubble(e.member); r.raw += e.text;
     r.text.innerHTML = markdown(r.raw); r.dots.textContent = "正在输入…"; scroll(); return;
@@ -490,27 +502,30 @@ function onEvent(e) {
   if (e.type === "pass") {
     const r = live[e.member];
     if (r) { r.el.remove(); delete live[e.member]; }
+    watching.delete(e.member);
     drawStatus();
     if (e.quiet) return;
-    const n = document.createElement("div"); n.className = "note"; n.textContent = `${(member(e.member) || {}).name || "成员"} 没有补充`; logEl.append(n); scroll(); return;
+    const n = document.createElement("div"); n.className = "note"; n.textContent = `${(member(e.member) || {}).name || "成员"} 没有补充`; place(n); scroll(); return;
   }
   if (e.type === "member_error") {
     const r = live[e.member];
     if (r) { r.dots.remove(); r.el.classList.remove("live"); delete live[e.member]; }
-    const n = document.createElement("div"); n.className = "note err"; n.textContent = `${(member(e.member) || {}).name || "成员"} 这次没能发言：${e.detail}`; logEl.append(n); scroll(); return;
+    watching.delete(e.member);
+    const n = document.createElement("div"); n.className = "note err"; n.textContent = `${(member(e.member) || {}).name || "成员"} 这次没能发言：${e.detail}`; place(n); scroll(); drawStatus(); return;
   }
   if (e.type === "checkpoint") { addChanges({ box: logEl }, e); return; }
   if (e.type === "done") {
     for (const r of Object.values(live)) { r.dots.remove(); r.el.classList.remove("live"); }
-    live = {}; dropPending();
+    live = {}; watching.clear(); dropPending();
     status = e.status === "stopped" ? "已停止" : e.status === "failed" ? "出错：" + (e.detail || "") : "";
     drawStatus();
   }
 }
 
 function drawStatus() {
-  const speaking = Object.keys(live).map(id => (member(id) || {}).name).filter(Boolean);
-  $("status").textContent = [status, speaking.length ? speaking.join("、") + " 正在发言" : ""].filter(Boolean).join(" · ");
+  const names = ids => [...ids].map(id => (member(id) || {}).name).filter(Boolean).join("、");
+  const speaking = names(Object.keys(live)), noting = names(watching);
+  $("status").textContent = [status, speaking && speaking + " 正在发言", noting && noting + " 正在记录"].filter(Boolean).join(" · ");
 }
 
 function setBusy(on) {
@@ -534,7 +549,7 @@ function send(text) {
 // ---------- dialogs ----------
 
 function showError(text) {
-  const n = document.createElement("div"); n.className = "note err"; n.textContent = text; logEl.append(n); follow = true; scroll();
+  const n = document.createElement("div"); n.className = "note err"; n.textContent = text; place(n); follow = true; scroll();
 }
 
 function dialog(title, body, buttons) {
