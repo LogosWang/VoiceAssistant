@@ -85,3 +85,28 @@ details.minutesLine{border-left:3px solid;padding:2px 0 2px 10px;font-size:12px;
 details.minutesLine summary{cursor:pointer}
 details.minutesLine[open]{background:color-mix(in srgb,var(--vscode-editor-foreground) 4%,transparent);padding:4px 10px;border-radius:0 4px 4px 0;color:var(--vscode-foreground)}
 details.minutesLine .body{margin-top:4px;font-size:var(--vscode-font-size)}
+.skipBtn{margin-left:10px;font-size:11px;padding:0 7px;vertical-align:1px}
+.msg.ai:not(.live) .skipBtn{display:none}
+.jointag{font-size:10.5px;color:var(--vscode-descriptionForeground);margin:-2px 0 -2px 10px}
+.mcard.joined{margin-left:10px}
+/* the plan */
+#plan { margin-top: 6px; border: 1px solid var(--vscode-panel-border, #8884); border-radius: 6px; padding: 4px 8px; max-height: 40vh; overflow: auto; }
+#plan summary { cursor: pointer; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.pstate { font-size: 11px; padding: 1px 7px; border-radius: 9px; background: #8883; }
+.pstate.pending { background: #d9a40033; color: var(--vscode-editorWarning-foreground, #d9a400); }
+.pstate.approved { background: #3794ff33; color: var(--vscode-textLink-foreground, #3794ff); }
+.pstate.done { background: #3fb95033; color: var(--vscode-testing-iconPassed, #3fb950); }
+.pstate.abandoned { background: #8883; opacity: .7; text-decoration: line-through; }
+.pprog { font-size: 11px; opacity: .7; }
+.pitems { margin: 6px 0 4px; padding-left: 22px; }
+.pitems li { margin: 3px 0; }
+.pitems li input { margin: 0 6px 0 0; vertical-align: -2px; }
+.pitems li.done .ptext { opacity: .65; }
+.ptext { white-space: pre-wrap; }
+.pby { font-size: 11px; opacity: .6; margin-left: 6px; }
+.prow { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin: 4px 0 2px; }
+.prow .hint { margin: 0; }
+.wtag.duty { background: #3794ff22; }
+details.planLine { border-left: 3px solid #888; padding: 4px 8px; margin: 6px 0; background: #8881; border-radius: 4px; }
+details.planLine summary { cursor: pointer; font-size: 12px; }
+.planText { white-space: pre-wrap; font-family: inherit; margin: 6px 0 2px; }

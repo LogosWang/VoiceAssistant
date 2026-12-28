@@ -270,8 +270,10 @@ app.innerHTML = `
   <div id="members"></div>
   <div class="shead"><span>设置</span></div>
   <div id="settings">
-    <label>发言方式<select id="order"><option value="turns">依次发言（能看到前面的人）</option><option value="together">同时发言（更快，同一轮互相看不到）</option></select></label>
+    <label>发言方式<select id="order"><option value="turns">依次发言（可让部分成员同时）</option><option value="together">全部同时发言</option></select></label>
     <label>每条消息最多讨论<select id="rounds">${[1, 2, 3, 4, 5, 6].map(n => `<option value="${n}">${n} 轮</option>`).join("")}</select></label>
+    <label title="一个成员这么久没有任何输出或操作，就判定它卡住了：结束它这一轮，轮到下一个人。等你确认的时间不算。">卡住多久自动跳过<select id="idle"><option value="5">5 分钟</option><option value="10">10 分钟</option><option value="20">20 分钟</option><option value="30">30 分钟</option><option value="60">60 分钟</option><option value="0">不自动跳过</option></select></label>
+    <label title="一个成员一轮最多能用多久，到了就结束它这一轮，轮到下一个人。">一轮最长<select id="limit"><option value="15">15 分钟</option><option value="30">30 分钟</option><option value="60">1 小时</option><option value="120">2 小时</option><option value="240">4 小时</option><option value="0">不限</option></select></label>
     <label>权限<select id="permission">${Object.entries(MODE_NAMES).map(([k, v]) => `<option value="${k}">${v}</option>`).join("")}</select></label>
     <button id="roles" class="link">管理角色模板…</button>
     <button id="connections" class="link">连接设置…</button>
@@ -281,6 +283,7 @@ app.innerHTML = `
   <header id="head">
     <div class="trow"><input id="title" spellcheck="false" title="协作室名称"><span id="where"></span><button id="minutes" class="small" title="打开旁听成员写的记录文件">打开记录</button><button id="clear" class="small" title="清空发言记录，成员从头开始">清空记录</button></div>
     <textarea id="topic" rows="1" placeholder="议题或项目说明：大家围绕什么讨论、目标是什么（所有成员都会看到）"></textarea>
+    <div id="plan" hidden></div>
   </header>
   <div id="log"></div>
   <div id="bottom">
@@ -330,20 +333,33 @@ function drawMembers() {
   $("addMember").disabled = !room;
   if (!room) return;
   if (!room.members.length) box.innerHTML = `<div class="hint">点“添加”拉 AI 进来，可以来自不同厂商，也可以同一家开好几个。</div>`;
+  else if (room.members.length > 1) {
+    const h = document.createElement("div"); h.className = "hint";
+    h.textContent = room.settings.order === "together" ? "现在是全部同时发言。" : "从上到下依次发言；点成员卡片上的 ∥ 让它和上一位同时进行。";
+    box.append(h);
+  }
+  const together = room.settings.order === "together";
+  let prevSpeaker = null;      // the speaking member before this one: watchers are no part of the order
   room.members.forEach((m, i) => {
-    const card = document.createElement("div"); card.className = "mcard"; card.style.borderLeftColor = colorOf(m.id);
+    const canJoin = !m.watch && prevSpeaker && !together;
+    const joined = canJoin && m.join;
+    if (!m.watch) prevSpeaker = m;
+    const card = document.createElement("div"); card.className = "mcard" + (joined ? " joined" : ""); card.style.borderLeftColor = colorOf(m.id);
     card.innerHTML = `<div class="mname"></div><div class="mline"></div>`;
     card.querySelector(".mname").textContent = m.name + (m.title ? `　${m.title}` : "");
+    if (DUTY_TAGS[m.duty]) { const t = document.createElement("span"); t.className = "wtag duty"; t.textContent = DUTY_TAGS[m.duty][0]; t.title = DUTY_TAGS[m.duty][1]; card.querySelector(".mname").append(t); }
     if (m.watch) { const t = document.createElement("span"); t.className = "wtag"; t.textContent = "旁听"; t.title = "不参与轮流发言；每个成员说完后，它都能看到这段时间里的全部发言和操作"; card.querySelector(".mname").append(t); }
     card.querySelector(".mline").textContent = memberLine(m);
     card.title = m.role || "";
     const tools = document.createElement("div"); tools.className = "mtools";
     const btn = (label, title, fn) => { const b = document.createElement("button"); b.textContent = label; b.title = title; b.onclick = e => { e.stopPropagation(); fn(); }; tools.append(b); };
+    if (canJoin) btn(joined ? "⇥" : "∥", joined ? "改回排在上一位之后" : "和上一位同时发言（并行）", () => saveMembers(room.members.map(x => x.id === m.id ? { ...x, join: !x.join } : x)));
     if (i > 0) btn("↑", "往前排", () => move(i, -1));
     if (i < room.members.length - 1) btn("↓", "往后排", () => move(i, 1));
     btn("×", "移出协作室", () => saveMembers(room.members.filter(x => x.id !== m.id)));
     card.append(tools);
     card.onclick = () => editMember(m);
+    if (joined) { const tag = document.createElement("div"); tag.className = "jointag"; tag.textContent = "∥ 与上一位同时"; box.append(tag); }
     box.append(card);
   });
 }
@@ -358,8 +374,11 @@ function saveMembers(list) {
 
 function drawSettings() {
   const off = !room;
-  for (const id of ["order", "rounds", "title", "topic", "clear", "minutes", "input", "send", "summary"]) $(id).disabled = off;
-  if (room) { $("order").value = room.settings.order; $("rounds").value = String(room.settings.rounds); }
+  for (const id of ["order", "rounds", "idle", "limit", "title", "topic", "clear", "minutes", "input", "send", "summary"]) $(id).disabled = off;
+  if (room) {
+    $("order").value = room.settings.order; $("rounds").value = String(room.settings.rounds);
+    $("idle").value = String(room.settings.idle ?? 10); $("limit").value = String(room.settings.limit ?? 120);
+  }
   $("permission").value = permission;
   $("title").value = room ? room.title : "";
   $("topic").value = room ? room.topic : "";
@@ -424,8 +443,16 @@ function drawEntry(e) {
     const d = document.createElement("details"); d.className = "minutesLine"; d.style.borderLeftColor = colorOf(e.from);
     const sum = document.createElement("summary");
     const who = document.createElement("b"); who.textContent = (member(e.from) || {}).name || e.name; who.style.color = colorOf(e.from);
-    sum.append(who, document.createTextNode(" 记了一条记录"));
+    sum.append(who, document.createTextNode(" 记了一条记录（所有成员都能看到）"));
     const b = document.createElement("div"); b.className = "body"; b.innerHTML = markdown(e.text);
+    d.append(sum, b); place(d); return d;
+  }
+  if (e.kind === "plan") {      // what the architect submitted, as it was then; the panel above has it now
+    const d = document.createElement("details"); d.className = "planLine"; d.open = true; d.style.borderLeftColor = colorOf(e.from);
+    const sum = document.createElement("summary");
+    const who = document.createElement("b"); who.textContent = (member(e.from) || {}).name || e.name; who.style.color = colorOf(e.from);
+    sum.append("📋 ", who, document.createTextNode(` 提交了执行计划 v${e.version}（提交时：未批准；现在的状态看上方计划栏）`));
+    const b = document.createElement("pre"); b.className = "planText"; b.textContent = e.text;
     d.append(sum, b); place(d); return d;
   }
   const m = member(e.from);
@@ -455,6 +482,10 @@ function bubble(mid) {
   const m = member(mid);
   const el = document.createElement("div"); el.className = "msg ai live"; el.style.borderLeftColor = colorOf(mid);
   el.append(head(m));
+  const skip = document.createElement("button"); skip.className = "skipBtn small"; skip.textContent = "跳过";
+  skip.title = "结束它这一轮，轮到下一个人；讨论不停";
+  skip.onclick = () => { skip.disabled = true; skip.textContent = "正在跳过…"; vs.postMessage({ type: "skip", member: mid }); };
+  el.firstChild.append(skip);
   const box = document.createElement("div"); box.className = "lbox";
   const tools = document.createElement("details"); tools.className = "used"; tools.hidden = true; tools.innerHTML = "<summary></summary>";
   const text = document.createElement("div"); text.className = "body";
@@ -514,12 +545,69 @@ function onEvent(e) {
     const n = document.createElement("div"); n.className = "note err"; n.textContent = `${(member(e.member) || {}).name || "成员"} 这次没能发言：${e.detail}`; place(n); scroll(); drawStatus(); return;
   }
   if (e.type === "checkpoint") { addChanges({ box: logEl }, e); return; }
+  if (e.type === "plan") { if (room) { room.plan = e.plan; drawPlan(); } return; }
   if (e.type === "done") {
     for (const r of Object.values(live)) { r.dots.remove(); r.el.classList.remove("live"); }
     live = {}; watching.clear(); dropPending();
     status = e.status === "stopped" ? "已停止" : e.status === "failed" ? "出错：" + (e.detail || "") : "";
     drawStatus();
   }
+}
+
+// ---------- the plan ----------
+
+const PLAN_STATES = { pending: "未批准", approved: "已批准待执行", done: "已执行", abandoned: "废弃" };
+const DUTY_TAGS = { plan: ["架构师", "提交执行计划；只读，不改文件"], exec: ["执行单元", "只按你批准的计划执行，做完的步骤会在计划上标记"] };
+let planOpen = true;
+
+function drawPlan() {
+  const box = $("plan"); box.textContent = "";
+  const has = room && room.members.some(m => m.duty);
+  const p = room && room.plan;
+  box.hidden = !has && !p;
+  if (box.hidden) return;
+  const d = document.createElement("details"); d.open = planOpen; d.ontoggle = () => { planOpen = d.open; };
+  const sum = document.createElement("summary");
+  if (!p) {
+    sum.innerHTML = `<b>执行计划</b><span class="pstate none">还没有</span>`;
+    const h = document.createElement("div"); h.className = "hint";
+    const who = room.members.filter(m => m.duty === "plan").map(m => m.name).join("、");
+    h.textContent = who ? `等架构师（${who}）提交。提交后要你批准，执行单元才会动手。` : "还没有架构师：在成员设置里把一个成员的“计划职责”设为架构师。";
+    d.append(sum, h); box.append(d); return;
+  }
+  const done = p.items.filter(i => i.done).length;
+  const b = document.createElement("b"); b.textContent = `执行计划 v${p.version}「${p.title || "未命名"}」`;
+  const st = document.createElement("span"); st.className = "pstate " + p.status; st.textContent = PLAN_STATES[p.status] || p.status;
+  const pr = document.createElement("span"); pr.className = "pprog"; pr.textContent = `${done}/${p.items.length} 已执行 · 架构师 ${p.author_name}`;
+  sum.append(b, st, pr);
+  d.append(sum);
+  const list = document.createElement("ol"); list.className = "pitems";
+  for (const i of p.items) {
+    const li = document.createElement("li"); li.className = i.done ? "done" : "";
+    const c = document.createElement("input"); c.type = "checkbox"; c.checked = i.done;
+    c.disabled = p.status !== "approved";
+    c.title = p.status === "approved" ? (i.done ? "改回未执行" : "手动标记为已执行") : "只有已批准的计划能标记";
+    c.onchange = () => { c.disabled = true; vs.postMessage({ type: "planMark", steps: [i.n], done: c.checked, version: p.version }); };
+    const t = document.createElement("span"); t.className = "ptext"; t.textContent = i.text;
+    li.append(c, t);
+    if (i.done && i.by) { const by = document.createElement("span"); by.className = "pby"; by.textContent = i.by; li.append(by); }
+    list.append(li);
+  }
+  d.append(list);
+  const row = document.createElement("div"); row.className = "prow";
+  const act = (label, cls, title, fn) => { const x = document.createElement("button"); x.className = "small " + cls; x.textContent = label; x.title = title; x.onclick = fn; row.append(x); };
+  const setStatus = (status, then) => vs.postMessage({ type: "planSet", status, version: p.version, then });
+  if (p.status === "pending") {
+    act("批准", "main", "批准后执行单元就能按这份计划动手；架构师不能再改它", () => setStatus("approved"));
+    if (!busy) act("批准并开始执行", "", "批准，并发一条消息让大家开始按计划执行", () => setStatus("approved", true));
+  }
+  if (p.status === "pending" || p.status === "approved")
+    act("废弃", "", p.status === "approved" ? "没执行的步骤不再执行；之后架构师可以提交新计划" : "不采用这份计划；架构师可以重新提交", () => setStatus("abandoned"));
+  const note = document.createElement("span"); note.className = "hint";
+  note.textContent = { pending: "要你批准后才会执行。不满意就在下面说，架构师会提交新版替换它。", approved: "执行单元按计划执行，做完的步骤会打勾。", done: "全部执行完了。架构师可以提交下一份计划。", abandoned: "已废弃，没打勾的步骤不再执行。架构师可以提交新计划。" }[p.status] || "";
+  row.append(note);
+  d.append(row);
+  box.append(d);
 }
 
 function drawStatus() {
@@ -535,6 +623,7 @@ function setBusy(on) {
   $("stop") && $("stop").remove();
   if (on) { const s = document.createElement("button"); s.id = "stop"; s.textContent = "停止"; s.onclick = () => vs.postMessage({ type: "stop" }); $("row").append(s); }
   $("summary").disabled = on || !room;
+  drawPlan();
   if (!on) drawStatus();
 }
 
@@ -617,13 +706,19 @@ function editMember(m) {
   const role = document.createElement("textarea"); role.rows = 4; role.value = m.role || ""; role.placeholder = "这个成员负责什么、站在什么立场、说话风格……成员只会看到这里写的描述";
   tpl.onchange = () => {
     if (tpl.value === "__new") { tpl.value = ""; return editRole(null, () => editMember(m)); }
-    const r = roles.find(x => x.id === tpl.value); if (r) { title.value = r.name; role.value = r.text; }
+    const r = roles.find(x => x.id === tpl.value); if (r) { title.value = r.name; role.value = r.text; dutySel.value = guessDuty(r.name, r.text); }
   };
+  const dutySel = select([["", "无（普通成员）"], ["plan", "架构师：只提交执行计划，只读"], ["exec", "执行单元：只按批准的计划执行"]], m.duty || "");
+  const dutyField = field("计划职责", dutySel);
+  const dutyHint = document.createElement("div"); dutyHint.className = "hint";
+  dutyHint.textContent = "架构师写的计划公开给所有人，要你批准后执行单元才能动手；执行单元做完哪几步就在计划上标记哪几步。旁听成员没有计划职责。";
   const watch = document.createElement("label"); watch.className = "check";
   const watchBox = document.createElement("input"); watchBox.type = "checkbox"; watchBox.checked = !!m.watch;
   const watchText = document.createElement("span");
-  watchText.innerHTML = "<b>旁听记录</b>：不参与轮流发言。每个成员说完、或你发消息后，它都会收到这段时间里的全部内容——每个人说的话、运行的命令、读写和编辑的文件、工具的输入和输出——按它的角色描述来记录。它只读，不改文件；写的记录显示在这里，并追加到记录文件。@ 它可以直接提问。";
+  watchText.innerHTML = "<b>旁听记录</b>：不参与轮流发言。每个成员说完、或你发消息后，它都会收到这段时间里的全部内容——每个人说的话、运行的命令、读写和编辑的文件、工具的输入和输出——按它的角色描述来记录。它只读，不改文件，不占轮次；写的记录所有成员都能看到，也会追加到记录文件。任何人（你或其他成员）@ 它，它都会单独回答。";
   watch.append(watchBox, watchText);
+  const syncDuty = () => { dutySel.disabled = watchBox.checked; if (watchBox.checked) dutySel.value = ""; };
+  watchBox.onchange = syncDuty; syncDuty();
   const saveTpl = document.createElement("button"); saveTpl.className = "link"; saveTpl.textContent = "把这个角色存为模板";
   saveTpl.onclick = () => {
     if (!title.value.trim()) return title.focus();
@@ -632,7 +727,7 @@ function editMember(m) {
     saveTpl.textContent = same ? "已更新模板" : "已存为模板";
   };
   body.append(field("名字", name), field("连接", prov), field("模型", model), effortField,
-              field("角色模板", tpl), field("角色", title), field("角色描述", role), saveTpl, watch);
+              field("角色模板", tpl), field("角色", title), field("角色描述", role), saveTpl, dutyField, dutyHint, watch);
   const isLocal = pid => !!(providers.find(p => p.id === pid) || {}).local;
   const warn = document.createElement("div"); warn.className = "hint warn"; body.append(warn);
   const checkLocal = () => {
@@ -641,11 +736,17 @@ function editMember(m) {
   };
   prov.addEventListener("change", checkLocal); checkLocal();
   dialog(isNew ? "添加成员" : `编辑成员：${m.name}`, body, [["取消", "", closeDialog], [isNew ? "添加" : "保存", "main", () => {
-    const next = { ...m, name: name.value.trim(), provider: prov.value, model: model.value, effort: effortField.hidden ? "" : effort.value, title: title.value.trim(), role: role.value.trim(), watch: watchBox.checked };
+    const next = { ...m, name: name.value.trim(), provider: prov.value, model: model.value, effort: effortField.hidden ? "" : effort.value, title: title.value.trim(), role: role.value.trim(), watch: watchBox.checked, duty: watchBox.checked ? "" : dutySel.value };
     saveMembers(isNew ? [...room.members, next] : room.members.map(x => x.id === m.id ? next : x));
     closeDialog();
   }]]);
   name.focus();
+}
+
+function guessDuty(name, text) {    // as the server guesses for members from before plans
+  if (/架构/.test(name || "")) return "plan";
+  if (/执行单元|(规划好|批准)\S{0,8}?计划/.test((name || "") + (text || ""))) return "exec";
+  return "";
 }
 
 function editRole(r, back) {
@@ -686,6 +787,8 @@ $("connections").onclick = () => vs.postMessage({ type: "connections" });
 $("minutes").onclick = () => room && vs.postMessage({ type: "openMinutes" });
 $("clear").onclick = () => vs.postMessage({ type: "clearRoom" });
 $("order").onchange = e => vs.postMessage({ type: "updateRoom", changes: { settings: { order: e.target.value } } });
+$("idle").onchange = e => vs.postMessage({ type: "updateRoom", changes: { settings: { idle: +e.target.value } } });
+$("limit").onchange = e => vs.postMessage({ type: "updateRoom", changes: { settings: { limit: +e.target.value } } });
 $("rounds").onchange = e => vs.postMessage({ type: "updateRoom", changes: { settings: { rounds: +e.target.value } } });
 $("permission").onchange = e => vs.postMessage({ type: "permission", mode: e.target.value });
 $("title").onchange = e => vs.postMessage({ type: "updateRoom", changes: { title: e.target.value } });
@@ -709,7 +812,7 @@ document.addEventListener("click", e => {
   b.textContent = "已复制"; setTimeout(() => { b.textContent = "复制"; }, 1200);
 });
 
-function drawAll() { drawRooms(); drawMembers(); drawSettings(); drawTo(); }
+function drawAll() { drawRooms(); drawMembers(); drawSettings(); drawTo(); drawPlan(); }
 
 window.addEventListener("message", ({ data: m }) => {
   if (m.type === "init") {
@@ -730,7 +833,14 @@ window.addEventListener("message", ({ data: m }) => {
     const card = document.querySelector(`.changes[data-card="${CSS.escape(String(m.card))}"]`);
     if (card) for (const row of card.querySelectorAll(".cfile")) if ((m.paths || []).includes(row.dataset.path)) row.classList.add("undone");
   }
-  else if (m.type === "error") showError(m.text);
+  else if (m.type === "planUpdate") {
+    if (!room) return;
+    room.plan = m.plan; drawPlan();
+    const have = new Set(entries.map(e => e.seq));   // the user's own plan changes, noted in the record
+    for (const e of m.log || []) if (!have.has(e.seq) && e.from === "user" && e.kind === "note") { entries.push(e); drawEntry(e); }
+    scroll();
+  }
+  else if (m.type === "error") { showError(m.text); drawPlan(); }
 });
 drawAll(); drawEmpty();
 vs.postMessage({ type: "ready" });

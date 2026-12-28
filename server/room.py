@@ -31,13 +31,16 @@ ORDERS = ("turns", "together")          # one after another, seeing each other; 
 MAX_ROUNDS = 6
 PASS = re.compile(r"^\s*\[?PASS\]?\s*[。.]?\s*$", re.I)
 CATCH_UP_CHARS = 40000                  # a member new to the room gets at most this much of the past
+IDLE_CHOICES = (0, 5, 10, 20, 30, 60)    # minutes with no sign of life before a turn counts as stuck; 0 never
+LIMIT_CHOICES = (0, 15, 30, 60, 120, 240)  # minutes one turn may take at most; 0 no limit
+GUARD_EVERY = 5                         # seconds between the watchdog's looks
 WATCH_INPUT_CHARS = 6000                # what a watcher is shown of one tool call's input
 WATCH_OUTPUT_CHARS = 4000               # and of its output; all of it is in activity.jsonl
 ROLES_FILE = os.path.join(shared.HOME, "room_roles.json")
 # Only the first list of templates; after that they're the user's to change or delete
 PRESET_ROLES = [
     ("主持人", "主持讨论：理清议题，推动大家收敛，适时总结共识、分歧和下一步。"),
-    ("架构师", "负责整体方案和架构取舍，关注可维护性、边界和长期代价。"),
+    ("架构师", "负责整体方案和架构取舍，关注可维护性、边界和长期代价。只为效率卡诺发布任务，设定执行计划，并提交给用户以供用户批准。"),
     ("实现者", "负责把方案落到代码，关注可行性、细节和工作量。"),
     ("审查者", "负责审查方案和代码，找出 bug、漏洞和遗漏的情况。"),
     ("挑刺者", "专门提反对意见，找方案里的假设和风险，逼大家把理由讲清楚。"),
@@ -47,8 +50,8 @@ PRESET_ROLES = [
     ("原初卡诺", "最初执行这个项目的原始执行 agent，对于执行该项目具有相当的经验，了解执行过程中的失败点和尝试过的解决方案以及成功的经验"),
     ("洞察卡诺", "负责所有逻辑推导，进行形式逻辑的检查，挖掘未被语言显式提及但客观存在的物理边界，和未被直接说出的前提，并基于这些前提结合逻辑推理能力给出有效洞察"),
     ("记录官", "“我来到，我看见，我记录”忠实记录并存档每一个协作者的话语，代码和文件修改，终端命令，电脑操作等一系列动作，只记录，不评价，不做别的实行，只有在被问到或@到的时候才根据已记录的事实回答。"),
-    ("效率卡诺", "按照已经规划好的执行计划执行任务，在架构师未敲定执行计划前直接说跳过，然后跳过发言"),
-    ("审判卡诺", "负责审查方案和代码，找出 bug、漏洞和遗漏的情况。"),
+    ("效率卡诺", "只执行已经被批准执行的架构计划中自己的任务，未被批准的不执行，执行完了自己的一个任务就在那个任务上标记已执行，如果无任务可执行就说跳过以跳过发言。"),
+    ("审判卡诺", "负责根据记录官的记录，审查方案和代码，找出 bug、漏洞和遗漏的情况。检查有无不当操作或错误观点，可以阅读记录官的公开记录，有不懂的问记录官。审判还需要检查不同成员是否忠实履职以及是否越界做了职责之外的事情。"),
 ]
 _lock = threading.RLock()
 
@@ -147,6 +150,10 @@ def _clean_member(m, old=None):
            "title": str(m.get("title") or "")[:24],     # the role's name, as shown
            "role": str(m.get("role") or "")[:2000],     # what it is told the role is
            "watch": bool(m.get("watch")),               # takes no turns; sees every turn in full
+           "join": bool(m.get("join")),                 # speaks at the same time as the one before it
+           # to the plan; a page from before plans sends none, and mustn't wipe it
+           "duty": "" if m.get("watch") else (m["duty"] if m.get("duty") in DUTIES else "") if "duty" in m
+                   else old.get("duty", guess_duty(m)),
            "watched": old.get("watched", 0),
            "session": old.get("session", m.get("session") if not old else None), "seen": old.get("seen", 0),
            "fork": old.get("fork", bool(m.get("fork")) if not old else False)}
@@ -156,13 +163,16 @@ def _clean_member(m, old=None):
 
 
 def _clean_settings(s, old=None):
-    s, old = s or {}, old or {"order": "turns", "rounds": 2}
+    s, old = s or {}, {"order": "turns", "rounds": 2, "idle": 10, "limit": 120, **(old or {})}
     order = s.get("order", old["order"])
-    try:
-        rounds = int(s.get("rounds", old["rounds"]))
-    except (TypeError, ValueError):
-        rounds = old["rounds"]
-    return {"order": order if order in ORDERS else "turns", "rounds": max(1, min(MAX_ROUNDS, rounds))}
+    def pick(key, allowed=None, lo=1, hi=MAX_ROUNDS):
+        try:
+            v = int(s.get(key, old[key]))
+        except (TypeError, ValueError):
+            v = old[key]
+        return (v if v in allowed else old[key]) if allowed else max(lo, min(hi, v))
+    return {"order": order if order in ORDERS else "turns", "rounds": pick("rounds"),
+            "idle": pick("idle", IDLE_CHOICES), "limit": pick("limit", LIMIT_CHOICES)}
 
 
 def _unique_names(members):
@@ -194,11 +204,15 @@ def get(rid):
     except (OSError, ValueError):
         return None
     room["minutes"], room["activity"] = minutes_path(rid), activity_path(rid)
+    for m in room["members"]:
+        if "duty" not in m:          # from before plans: going by the role
+            m["duty"] = guess_duty(m)
+    room["plan"] = plan(rid)
     return room
 
 
 def _save(room):
-    room = {k: v for k, v in room.items() if k not in ("minutes", "activity")}
+    room = {k: v for k, v in room.items() if k not in ("minutes", "activity", "plan")}
     room["updated"] = time.time()
     _write_json(os.path.join(_dir(room["id"]), "room.json"), room)
 
@@ -319,6 +333,205 @@ def add_minutes(rid, name, text):
         f.write(f"\n## {time.strftime('%Y-%m-%d %H:%M:%S')} · {name}\n\n{text.strip()}\n")
 
 
+# ---------- the plan ----------
+# One plan at a time, written by the room's architect, public to all. It does nothing until the
+# user approves it; then the executors carry it out and mark the steps they've done. All of them
+# done, and it's done; the user may abandon it instead, approved or not.
+
+PLAN_STATES = {"pending": "未批准", "approved": "已批准待执行", "done": "已执行", "abandoned": "废弃"}
+DUTIES = ("", "plan", "exec")
+PLAN_BLOCK = re.compile(r"<plan>(.*?)</plan>", re.S | re.I)
+DONE_TAG = re.compile(r"<done>(.*?)</done>", re.S | re.I)
+PLAN_ITEM = re.compile(r"^(?:\*\*)?(?:(\d{1,3})\s*[.、:：)）]|第\s*(\d{1,3})\s*步\s*[.、:：]?)(?:\*\*)?\s*(\S.*)$")
+
+
+CODE = re.compile(r"```.*?```|`[^`\n]*`", re.S)
+
+
+def uncoded(text):
+    """Tags quoted as code are talked about, not used."""
+    return CODE.sub("", text or "")
+
+
+def done_numbers(text):
+    """<done>2</done>, <done>1, 3</done>, <done>4-6</done>: the step numbers, in order, once each."""
+    out = []
+    for tag in DONE_TAG.findall(uncoded(text)):
+        for a, b in re.findall(r"(\d{1,3})(?:\s*[-~～–]\s*(\d{1,3}))?", tag):
+            lo, hi = int(a), int(b or a)
+            out += range(lo, min(hi, lo + 100) + 1) if hi >= lo else [lo]
+    return list(dict.fromkeys(out))
+
+
+def plan_path(rid):
+    return os.path.join(_dir(rid), "plan.json")
+
+
+def plans(rid):
+    """{"current": the plan, or None; "history": the ones it replaced}"""
+    try:
+        with open(plan_path(rid), encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return {"current": data.get("current"), "history": data.get("history") or []}
+    except (OSError, ValueError):
+        pass
+    return {"current": None, "history": []}
+
+
+def plan(rid):
+    return plans(rid)["current"]
+
+
+def guess_duty(m):
+    if m.get("watch"):
+        return ""
+    if "架构" in (m.get("title") or ""):
+        return "plan"
+    if re.search(r"执行单元|(规划好|批准)\S{0,8}?计划", (m.get("title") or "") + (m.get("role") or "")):
+        return "exec"
+    return ""
+
+
+def duty(m):
+    """What a member is to the plan: "plan" writes it, "exec" carries it out, "" neither."""
+    return m.get("duty") if m.get("duty") in DUTIES else ""
+
+
+def parse_plan(body):
+    """A title line, if any, then numbered steps; lines under a step belong to it."""
+    title, items = "", []
+    for line in body.strip().splitlines():
+        hit = PLAN_ITEM.match(line)
+        if hit:
+            items.append({"n": len(items) + 1, "text": hit.group(3).strip(), "done": False, "by": None, "at": None})
+        elif items:
+            if line.strip():
+                items[-1]["text"] += "\n" + line.rstrip()
+        elif line.strip() and not title:
+            title = re.sub(r"^\s*(#+\s*|标题\s*[:：]\s*)", "", line).strip()[:120]
+    return title, items
+
+
+def render_plan(p, short=False):
+    if not p:
+        return "（还没有执行计划）"
+    done = sum(i["done"] for i in p["items"])
+    head = (f"执行计划 v{p['version']}「{p['title'] or '未命名'}」 · 架构师 {p['author_name']} · "
+            f"状态：{PLAN_STATES[p['status']]} · 已执行 {done}/{len(p['items'])}")
+    lines = [head]
+    for i in p["items"]:
+        mark = "[x]" if i["done"] else "[ ]"
+        by = f"（{i['by']} 标记已执行）" if i["done"] and i.get("by") else ""
+        first, _, rest = i["text"].partition("\n")
+        lines.append(f"{i['n']}. {mark} {first}{by}" + ("" if short or not rest else "\n" + rest))
+    return "\n".join(lines)
+
+
+def _write_plans(rid, data):
+    _write_json(plan_path(rid), data)
+
+
+def submit_plan(rid, mid, body):
+    """The architect's plan, from its words. Returns (plan or None, what to tell the room)."""
+    with _Locked(rid):
+        room = get(rid)
+        me = next((m for m in room["members"] if m["id"] == mid), None)
+        if not me or duty(me) != "plan":
+            return None, f"{me['name'] if me else mid} 不是架构师，它写的计划不算数。"
+        title, items = parse_plan(body)
+        if not items:
+            return None, f"{me['name']} 提交的计划里没有编号的步骤（1. 2. 3. …），没有收下。"
+        data = plans(rid)
+        cur = data["current"]
+        if cur and cur["status"] == "approved":
+            return None, (f"{me['name']} 又提交了一份计划，没有收下：v{cur['version']} 已经批准，正在执行。"
+                          "要换计划，先请用户把它废弃。")
+        version = max([p["version"] for p in data["history"]] + [cur["version"] if cur else 0]) + 1
+        if cur and cur["status"] == "pending":
+            revised = cur["version"]       # not approved yet: the new one takes its place
+            data["history"].append(dict(cur, status="abandoned", closed=time.time(), replaced_by=version))
+        else:
+            revised = None
+            if cur:
+                data["history"].append(cur)
+        p = {"id": "p" + secrets.token_hex(3), "version": version, "title": title, "items": items[:60],
+             "author": mid, "author_name": me["name"], "status": "pending", "t": time.time()}
+        data["current"] = p
+        _write_plans(rid, data)
+    word = f"修订了执行计划（v{revised} → v{version}）" if revised else f"提交了执行计划 v{version}"
+    append(rid, mid, render_plan(p), kind="plan", version=version, status="pending")
+    record(rid, {"kind": "plan", "event": "submitted", "who": me["name"],
+                 "text": f"{me['name']} {word}，等待用户批准", "plan": render_plan(p)})
+    return p, f"{me['name']} {word}，等待用户批准。"
+
+
+def mark_plan(rid, who, numbers, done=True, mid=None):
+    """Steps marked done (or not) by an executor (mid) or the user. Returns (plan, what to tell)."""
+    with _Locked(rid):
+        room = get(rid)
+        me = next((m for m in room["members"] if m["id"] == mid), None) if mid else None
+        if mid and (not me or duty(me) != "exec"):
+            return None, f"{who} 不是执行单元，它的标记不算数。"
+        data = plans(rid)
+        p = data["current"]
+        if not p or p["status"] != "approved":
+            state = PLAN_STATES[p["status"]] if p else "没有计划"
+            return None, f"{who} 标记的步骤没有记上：现在{'的计划是' if p else ''}「{state}」，只有已批准的计划才能标记。"
+        valid = {i["n"]: i for i in p["items"]}
+        bad = [n for n in numbers if n not in valid]
+        changed = []
+        for n in numbers:
+            i = valid.get(n)
+            if i and i["done"] != done:
+                i.update(done=done, by=who if done else None, at=time.time() if done else None)
+                changed.append(n)
+        finished = all(i["done"] for i in p["items"])
+        if finished:
+            p.update(status="done", closed=time.time())
+        _write_plans(rid, data)
+    msgs = []
+    if changed:
+        steps_ = "、".join(map(str, changed))
+        msgs.append(f"{who} 把计划 v{p['version']} 的第 {steps_} 步标记为{'已执行' if done else '未执行'}"
+                    f"（{sum(i['done'] for i in p['items'])}/{len(p['items'])}）。")
+    if bad:
+        msgs.append(f"计划里没有第 {'、'.join(map(str, bad))} 步，这几个标记没有记上。")
+    if finished and changed:
+        msgs.append(f"计划 v{p['version']} 全部执行完，状态变为「已执行」。")
+    text = "".join(msgs)
+    if text:
+        append(rid, mid or "user", text, kind="note")
+    if changed:
+        record(rid, {"kind": "plan", "event": "done" if finished else "marked", "who": who, "text": text,
+                     "plan": render_plan(p)})
+    return p, text
+
+
+def set_plan_status(rid, status, version=None):
+    """The user's say: approve a pending plan, or abandon one that's pending or approved."""
+    with _Locked(rid):
+        data = plans(rid)
+        p = data["current"]
+        if not p or (version and p["version"] != version):
+            raise ValueError("计划已经变了，刷新后再试")
+        if status == "approved" and p["status"] != "pending":
+            raise ValueError(f"只有未批准的计划能批准，这份是「{PLAN_STATES[p['status']]}」")
+        if status == "abandoned" and p["status"] not in ("pending", "approved"):
+            raise ValueError(f"这份计划已经是「{PLAN_STATES[p['status']]}」了")
+        if status not in ("approved", "abandoned"):
+            raise ValueError("不认识的计划状态")
+        p["status"] = status
+        p["approved" if status == "approved" else "closed"] = time.time()
+        _write_plans(rid, data)
+    done = sum(i["done"] for i in p["items"])
+    text = (f"用户批准了执行计划 v{p['version']}，执行单元可以按计划开始执行。" if status == "approved" else
+            f"用户废弃了执行计划 v{p['version']}（已执行 {done}/{len(p['items'])}，其余不再执行）。")
+    append(rid, "user", text, kind="note")
+    record(rid, {"kind": "plan", "event": status, "who": "用户", "text": text, "plan": render_plan(p)})
+    return p
+
+
 def from_conversation(sid, provider, cwd):
     """A room that carries on a chat: what was said becomes its record, and the chat's AI its first
     member, on a copy of its own session where the CLI can make one, so it remembers everything."""
@@ -380,6 +593,10 @@ def system_prompt(room, me):
         mine = "  ← 这是你" if m["id"] == me["id"] else ""
         lines.append(f"- {label(m)}：{(m.get('title') + '，') if m.get('title') else ''}{m.get('role') or '普通成员'}{mine}")
     lines.append(f"""
+## 发言顺序
+{order_line(room)}
+标“∥”的几位在同一步里同时进行：同一步里互相看不到对方这一步的发言和操作，下一次发言时才看到。
+
 ## 你是「{me['name']}」{('，角色：' + me['title']) if me.get('title') else ''}
 {me.get('role') or '以你自己的判断参与讨论。'}
 
@@ -392,8 +609,44 @@ def system_prompt(room, me):
 6. 用户发的消息里如果点名只给某些成员，没点到你的就不用回应用户那条。
 7. 完整的发言记录在 {log_path(room['id'])}（每行一条 JSON），需要回看时可以读取。""")
     if any(m.get("watch") for m in room["members"]):
-        lines.append(f"8. 标着“旁听”的成员不参与轮流发言，只在旁边看着并记录；它写的记录在 {minutes_path(room['id'])}，需要时可以读取。")
+        lines.append("8. 标着“旁听”的成员不参与轮流发言，只在旁边看着每个人说的话和做的每个操作，并写下记录。"
+                     "它的记录会以“【名字 的记录】”出现在新消息里，你可以直接据此核对别人说的和做的是否一致。"
+                     "对记录有不理解或需要细节的地方，在发言里写 @它的名字 提问，它会单独回答，你下次发言时能看到。")
+    lines += plan_rules(room, me)
     return "\n".join(lines)
+
+
+def plan_rules(room, me):
+    planners = [m["name"] for m in room["members"] if duty(m) == "plan"]
+    doers = [m["name"] for m in room["members"] if duty(m) == "exec"]
+    if not planners and not doers:
+        return []
+    out = [f"""
+## 执行计划
+架构师：{'、'.join(planners) or '（没有）'}；执行单元：{'、'.join(doers) or '（没有）'}。
+协作室里同一时间只有一份公开的执行计划，由架构师提交，所有人都能看到。计划的状态：
+- 未批准：用户还没批准，谁都不能按它动手；架构师可以根据讨论提交新版替换它。
+- 已批准待执行：用户批准了，执行单元按它执行，做完哪几步就标记哪几步。架构师不能再提交新计划。
+- 已执行：所有步骤都标记了已执行。
+- 废弃：用户决定不再执行（没做完的步骤就不做了）。之后架构师可以提交新计划。
+只有用户能批准或废弃计划。每次轮到你时，新消息的最后会附上计划的最新状态。"""]
+    d = duty(me)
+    if d == "plan":
+        out.append("""
+## 你是架构师
+1. 你只负责计划：你是只读的，可以读文件、查资料，但不要修改项目文件，不要运行会改动东西的命令，也不要调用 ExitPlanMode 之类的工具。
+2. 提交计划的方法：在发言里写一个 <plan> … </plan> 块。块里第一行是标题，后面每一步一行，用 1. 2. 3. 编号；一步下面可以有不编号的补充说明行。每一步要具体到执行单元能直接照做、做完能核对的程度，写清楚谁做（如果要分工）、改哪里、怎么验证。
+3. 一次发言只写一个 <plan> 块，块外可以简短说明思路；提到计划时不要再写出 <plan> 标签。计划未批准时，再写一个 <plan> 块就是提交新版，整份替换旧版；计划已批准时写的 <plan> 不会被收下。
+4. 计划执行中发现需要调整，就说明原因，请用户废弃当前计划后再提交新的。""")
+    elif d == "exec":
+        out.append("""
+## 你是执行单元
+1. 只有在计划是「已批准待执行」时你才能动手，而且只做计划里的步骤；计划外的事不要做，觉得需要就提出来，由架构师修订、用户批准。
+2. 没有已批准的计划时，你这一轮是只读的：不要修改任何文件，没有要说的就回复 [PASS]。
+3. 做完并核对过某几步后，在发言里写 <done>2</done> 或 <done>2,3</done>（写步骤编号）把它们标记为已执行。只标记你自己这一轮确实做完、验证过的步骤；没做完的不要标。
+   这个标签一写就生效：提到别人的标记、或者说“等第 2 步做完”这类话时，用文字写“第 2 步”，不要写出 <done> 标签。
+4. 和其他执行单元同时进行时，按计划里的分工只做自己那部分，不要重复做别人的步骤。""")
+    return out
 
 
 def watch_system_prompt(room, me):
@@ -412,11 +665,12 @@ def watch_system_prompt(room, me):
 
 ## 你的工作方式
 1. 你不参与轮流发言。每当有成员说完一段、或者用户发了消息，你都会收到这段时间里的全部材料：每个人说的话，以及他们做的每一个操作（运行的命令、读写和编辑的文件、调用的工具，连同输入和输出），按发生的顺序排列。
-2. 按你的角色要求处理这些材料。角色没有别的要求时，就忠实记录：谁、什么时候、说了什么、做了什么、结果如何。不要编造材料里没有的内容，不要漏掉操作；材料里标明被截断的地方照实注明。
-3. 你写的内容会原样追加到记录文件 {minutes_path(room['id'])}，在协作室里折叠显示，不算发言，其他成员不会自动收到，需要时他们会去读这个文件。直接写记录本身，不要写“记录一条”之类的开场白。
+2. 每段都标了起止时间；标着“与某某同时进行”的几段是并行发生的，时间上互相重叠，按各自的起止时间记，不要把它们写成先后关系，也不要把一个人的操作记到另一个人名下。按你的角色要求处理这些材料。角色没有别的要求时，就忠实记录：谁、什么时候、说了什么、做了什么、结果如何。不要编造材料里没有的内容，不要漏掉操作；材料里标明被截断的地方照实注明。
+3. 你写的记录所有成员都能看到：它会出现在每个成员下次收到的新消息里，同时原样追加到记录文件 {minutes_path(room['id'])}。它不算发言，不占轮次。直接写记录本身，不要写“记录一条”之类的开场白。
 4. 如果这批材料里没有任何需要记录的内容，只回复 [PASS] 这一个词。
-5. 用户 @ 你提问时，根据你看到的全部内容直接回答。
-6. 你是只读的，不要修改项目文件。需要核对时可以读取文件；所有操作的完整原始记录在 {activity_path(room['id'])}（每行一条 JSON，字段 aseq 是编号）。""")
+5. 有人 @ 你提问时，你会单独收到问题，到时根据你看到的全部内容回答。记录的时候不用回答问题。
+6. 执行计划的提交、批准、步骤标记和废弃也会作为单独一段出现在材料里，照实记下是谁、在什么时候、改成了什么状态。
+7. 你是只读的，不要修改项目文件。需要核对时可以读取文件；所有操作的完整原始记录在 {activity_path(room['id'])}（每行一条 JSON，字段 aseq 是编号）。""")
     return "\n".join(lines)
 
 
@@ -434,12 +688,17 @@ def _when(t):
 def _render_activity(room, e):
     names = {m["id"]: m for m in room["members"]}
     where = f"{activity_path(room['id'])} 第 {e['aseq']} 条"
+    if e["kind"] == "plan":
+        return f"## [{_when(e['t'])}] 执行计划变动（{e.get('who', '')}）\n{e['text']}\n计划现在是：\n{e['plan']}"
     if e["kind"] == "user":
         to = f" → 只发给 {'、'.join(names[i]['name'] for i in e['to'] if i in names)}" if e.get("to") else " → 全体"
         return f"## [{_when(e['t'])}] 用户{to}\n{e['text']}"
     m = names.get(e["member"]) or {"name": e.get("name", "?"), "provider": e.get("provider", ""), "model": e.get("model", "")}
-    result = {"ok": "完成", "stopped": "被停止", "pass": "没有补充（PASS）"}.get(e.get("status"), f"出错：{e.get('detail', '')}")
-    out = [f"## [{_when(e['t'])}] {label(dict(m, model=e.get('model') or m.get('model')))} 第 {e.get('round', 1)} 轮，结果：{result}"]
+    result = {"ok": "完成", "stopped": "被停止", "pass": "没有补充（PASS）",
+              "cut": f"被中止：{e.get('detail', '')}"}.get(e.get("status"), f"出错：{e.get('detail', '')}")
+    span = f"{_when(e['started'])}–{_when(e['t'])}" if e.get("started") else _when(e["t"])
+    along = f"（与 {'、'.join(e['with'])} 同时进行）" if e.get("with") else ""
+    out = [f"## [{span}] {label(dict(m, model=e.get('model') or m.get('model')))} 第 {e.get('round', 1)} 轮{along}，结果：{result}"]
     n = 0
     for p in e.get("parts", []):
         if p["type"] == "text" and p["text"].strip():
@@ -456,6 +715,22 @@ def _render_activity(room, e):
     if n == 0:
         out.append("（这一轮没有操作）")
     return "\n".join(out)
+
+
+def mentioned(room, text):
+    """The watching members a message calls on, by name or by role name: @记录官 works too."""
+    out = []
+    for m in room["members"]:
+        if m.get("watch") and any(re.search("@" + re.escape(n) + r"(?![A-Za-z0-9_])", text or "")
+                                  for n in (m["name"], m.get("title")) if n):
+            out.append(m["id"])
+    return out
+
+
+def answer_prompt(questions):
+    asks = "\n\n".join(f"【{who}】\n{text}" for who, text in questions)
+    return (f"# 有人 @ 了你\n\n{asks}\n\n---\n请根据你看到和记录下来的全部内容回答。"
+            "你的回答会作为一条正常发言，所有成员和用户都能看到。只说事实，材料里没有的就说没有记录到。")
 
 
 def watch_prompt(room, me, entries, answer):
@@ -484,13 +759,16 @@ def _format(e):
     who = "用户" if e["from"] == "user" else e["name"]
     if e.get("kind") == "note":
         return f"（{e['text']}）"
+    if e.get("kind") == "minutes":
+        return f"【{who} 的记录】\n{e['text']}"
+    if e.get("kind") == "plan":
+        return f"【{who} 提交的执行计划 v{e.get('version', '?')}，等待用户批准】\n{e['text']}"
     return f"【{who}{to}】\n{e['text']}"
 
 
-def turn_prompt(room, me, round_no, rounds):
+def turn_prompt(room, me, round_no, rounds, partners=()):
     """What happened since this member last spoke, and that it's its turn."""
-    entries = [e for e in read_log(room["id"], me.get("seen", 0) if me.get("session") else 0)
-               if e["from"] != me["id"] and e.get("kind") != "minutes"]
+    entries = [e for e in read_log(room["id"], me.get("seen", 0) if me.get("session") else 0) if e["from"] != me["id"]]
     names = {m["id"]: m["name"] for m in room["members"]}
     for e in entries:
         if e.get("to"):
@@ -508,7 +786,50 @@ def turn_prompt(room, me, round_no, rounds):
     head = "# 自你上次发言以来的新消息" if me.get("session") else "# 到目前为止的发言"
     body = "\n\n".join(blocks) if blocks else "（没有新消息）"
     where = f"第 {round_no} 轮（最多 {rounds} 轮）" if rounds > 1 else "这一轮"
-    return f"{head}\n\n{body}\n\n---\n现在轮到你（{me['name']}）发言，{where}。没有新内容就只回复 [PASS]。"
+    names = {m["id"]: m["name"] for m in room["members"]}
+    together = ""
+    if partners:
+        who = "、".join(names.get(i, i) for i in partners)
+        together = (f"\n这一步你和 {who} 同时进行，你们这一步互相看不到对方在说什么、做什么。"
+                    "按分工只做你自己那部分；不要改别人负责的文件，必须动同一个文件时先说明，留给下一步协调。")
+    now = plan_now(room, me)
+    return f"{head}\n\n{body}{now}\n\n---\n现在轮到你（{me['name']}）发言，{where}。{together}没有新内容就只回复 [PASS]。"
+
+
+def plan_now(room, me):
+    if not any(duty(m) for m in room["members"]):
+        return ""
+    p = plan(room["id"])
+    out = f"\n\n# 执行计划的最新状态\n{render_plan(p)}"
+    d, state = duty(me), p and p["status"]
+    if d == "exec":
+        out += ("\n\n计划已批准：按计划执行，做完的步骤用 <done>编号</done> 标记。" if state == "approved" else
+                "\n\n现在没有已批准的计划：你这一轮是只读的，不要动手。")
+    elif d == "plan":
+        out += {"approved": "\n\n计划已批准，正在执行：不能再提交新计划。",
+                "pending": "\n\n计划等待用户批准；需要修改就写新的 <plan> 块替换它。"}.get(state, "\n\n现在可以提交新计划（写 <plan> 块）。")
+    return out
+
+
+def steps(room, only=None):
+    """The order of speaking: a list of steps, each the member ids that speak at the same time.
+    In turns, a member marked join goes with the step before it; all together is one step."""
+    out = []
+    for m in room["members"]:
+        if m.get("watch"):
+            continue
+        if out and (m.get("join") or room["settings"]["order"] == "together"):
+            out[-1].append(m["id"])
+        else:
+            out.append([m["id"]])
+    if only is not None:
+        out = [[i for i in step if i in only] for step in out]
+    return [step for step in out if step]
+
+
+def order_line(room):
+    names = {m["id"]: m["name"] for m in room["members"]}
+    return " → ".join(" ∥ ".join(names[i] for i in step) + ("（同时）" if len(step) > 1 else "") for step in steps(room))
 
 
 def is_pass(text):
@@ -532,6 +853,16 @@ class Discussion:
         self.stopping = False
         self.agents = {}
         self._news = None        # tells the watchers there's more to see
+        self.beat = {}           # member id -> when it last showed a sign of life
+        self.waiting = {}        # member id -> questions of its that wait for the user
+        self.cut = {}            # member id -> why its turn was ended for it
+
+    def skip(self, mid):
+        """Ends one member's turn; the discussion goes on without it."""
+        agent = self.agents.get(mid)
+        if agent:
+            self.cut[mid] = "被你跳过了"
+            agent.stop()
 
     def stop(self):
         self.stopping = True
@@ -551,7 +882,7 @@ class Discussion:
             self.out({"type": "said", "entry": say(self.rid, text.strip(), to)})
         if not ids:
             return "empty"
-        asked = [i for i in to or [] if i in watchers]
+        asked = list(dict.fromkeys([i for i in to or [] if i in watchers] + mentioned(room, text)))
         speakers = [i for i in to] if to else [i for i in ids if i not in watchers]
         speakers = [i for i in speakers if i not in watchers]
         watching = None
@@ -559,7 +890,7 @@ class Discussion:
             self._news = queue.SimpleQueue()
             watching = threading.Thread(target=self._watch, daemon=True)
             watching.start()
-            self._news.put(("asked", asked) if asked else "news")
+            self._news.put(("asked", [(i, "用户", text.strip()) for i in asked]) if asked else "news")
         try:
             return self._rounds(room, speakers, 1 if to else room["settings"]["rounds"])
         finally:
@@ -568,26 +899,26 @@ class Discussion:
                 watching.join()
 
     def _rounds(self, room, speakers, rounds):
-        if not speakers:
+        order = steps(room, set(speakers))
+        if not order:
             return "ok"
-        together = room["settings"]["order"] == "together" and len(speakers) > 1
         for r in range(1, rounds + 1):
             self.out({"type": "round", "n": r, "of": rounds})
-            if together:
+            said = []
+            for step in order:
+                if self.stopping:
+                    break
+                if len(step) == 1:
+                    said.append(self.turn(step[0], r, rounds))
+                    continue
                 results = {}
-                threads = [threading.Thread(target=lambda i=i: results.__setitem__(i, self.turn(i, r, rounds)), daemon=True)
-                           for i in speakers]
+                threads = [threading.Thread(target=lambda i=i: results.__setitem__(
+                    i, self.turn(i, r, rounds, partners=[j for j in step if j != i])), daemon=True) for i in step]
                 for t in threads:
                     t.start()
                 for t in threads:
                     t.join()
-                said = [results.get(i) for i in speakers]
-            else:
-                said = []
-                for i in speakers:
-                    if self.stopping:
-                        break
-                    said.append(self.turn(i, r, rounds))
+                said += [results.get(i) for i in step]
             if self.stopping:
                 return "stopped"
             if "said" not in said:      # nobody added anything, or nobody could
@@ -597,66 +928,126 @@ class Discussion:
     def _agent(self, me, permission, system, on_text, asks=True):
         import agent_core          # here, so the rest of this module needs no CLI
         mid = me["id"]
+        def alive():
+            self.beat[mid] = time.time()
+        def text(t):
+            alive()
+            on_text(t)
+        def step(s):
+            alive()
+            self.out({"type": "step", "member": mid, **s})
+        def question(q):      # the user may take their time: that isn't being stuck
+            self.waiting[mid] = self.waiting.get(mid, 0) + 1
+            try:
+                return self.ask(mid, q)
+            finally:
+                self.waiting[mid] -= 1
+                alive()
         return agent_core.Agent(
             me["provider"], self.cwd, permission, system=system, session=me.get("session"),
             add_dirs=[_dir(self.rid)], model=me.get("model") or None, effort=me.get("effort") or None,
-            on_text=on_text, on_step=lambda s: self.out({"type": "step", "member": mid, **s}),
-            on_permission=(lambda q: self.ask(mid, q)) if self.ask and asks else None,
+            on_text=text, on_step=step,
+            on_permission=question if self.ask and asks else None,
             on_session=lambda s: set_member(self.rid, mid, session=s, fork=False), fork=bool(me.get("fork")),
             on_log=lambda m: self.log(f"[room {me['name']}] {m}"), may_schedule=False)
 
     def _go(self, me, agent, prompt):
+        """Runs one turn with a watchdog: no sign of life for settings.idle minutes, or more than
+        settings.limit minutes in all, and the turn is ended for it. Returns ("cut", why) then."""
+        mid = me["id"]
+        settings = _clean_settings((get(self.rid) or {}).get("settings"))
+        idle, limit = settings["idle"] * 60, settings["limit"] * 60
         local = providers.PROVIDERS[me["provider"]].get("local")
-        self.agents[me["id"]] = agent
+        self.agents[mid] = agent
+        self.cut.pop(mid, None)
+        over = threading.Event()
+        def guard():
+            start = self.beat[mid] = time.time()
+            while not over.wait(GUARD_EVERY):
+                now = time.time()
+                if self.waiting.get(mid):
+                    self.beat[mid] = now
+                    continue
+                if idle and now - self.beat[mid] > idle:
+                    self.cut[mid] = f"{settings['idle']} 分钟没有任何输出或操作，判定为卡住了"
+                elif limit and now - start > limit:
+                    self.cut[mid] = f"这一轮超过了 {settings['limit']} 分钟的上限"
+                else:
+                    continue
+                self.log(f"[room {me['name']}] cut: {self.cut[mid]}")
+                agent.stop()
+                return
         try:
             if local:
                 self._local.acquire()
-            return ("stopped", "") if self.stopping else agent.run(prompt)
+            if self.stopping:
+                return "stopped", ""
+            threading.Thread(target=guard, daemon=True).start()
+            status, detail = agent.run(prompt)
         finally:
+            over.set()
             if local:
                 self._local.release()
-            self.agents.pop(me["id"], None)
+            self.agents.pop(mid, None)
+        if self.cut.get(mid) and not self.stopping:
+            return "cut", self.cut[mid]
+        return status, detail
 
     def _failed(self, me, status, detail):
         why = {"auth": "登录或 key 有问题", "missing": f"没有安装 {detail}"}.get(status, detail)
         self.out({"type": "member_error", "member": me["id"], "status": status, "detail": why})
-        append(self.rid, me["id"], f"{me['name']} 这次没能发言：{why}", kind="note")
+        if status == "cut":
+            append(self.rid, me["id"], f"{me['name']} 这一轮被中止：{why}。它已做的操作照常保留，讨论继续。", kind="note")
+        else:
+            append(self.rid, me["id"], f"{me['name']} 这次没能发言：{why}", kind="note")
 
-    def turn(self, mid, round_no, rounds, retried=False):
+    def turn(self, mid, round_no, rounds, retried=False, partners=()):
         import agent_core
         room = get(self.rid)
         me = next((m for m in room["members"] if m["id"] == mid), None)
         if not me or self.stopping:
             return "gone"
         if not retried:
-            self.out({"type": "turn", "member": mid, "round": round_no})
+            self.out({"type": "turn", "member": mid, "round": round_no, "with": list(partners)})
         seen = _last_seq(self.rid)
+        started = time.time()
         said = []
         def on_text(t):
             said.append(t)
             self.out({"type": "text", "member": mid, "text": t})
-        agent = self._agent(me, self.permission, system_prompt(room, me), on_text)
-        status, detail = self._go(me, agent, turn_prompt(room, me, round_no, rounds))
+        # the architect only plans; an executor only acts on a plan the user approved
+        p = plan(self.rid)
+        hands_off = duty(me) == "plan" or (duty(me) == "exec" and not (p and p["status"] == "approved"))
+        agent = self._agent(me, "plan" if hands_off else self.permission, system_prompt(room, me), on_text,
+                            asks=not hands_off)
+        status, detail = self._go(me, agent, turn_prompt(room, me, round_no, rounds, partners))
         if status == "no_conversation" and not retried:   # the CLI lost the session: start over from the record
             set_member(self.rid, mid, session=None, seen=0)
-            return self.turn(mid, round_no, rounds, retried=True)
+            return self.turn(mid, round_no, rounds, retried=True, partners=partners)
         text = "".join(said).strip()
         passed = status == "ok" and is_pass(text)
         if status == "ok":
             set_member(self.rid, mid, seen=seen)
         entry = None
+        blocks = PLAN_BLOCK.findall(uncoded(text)) if text and not passed else []
+        marks = done_numbers(text) if text and not passed else []
         if text and not passed:
-            tools = [{"name": p["name"], "brief": agent_core.brief(p.get("input"))[:80], "error": p.get("error", False)}
-                     for p in agent.parts if p["type"] == "tool"][:40]
-            entry = append(self.rid, mid, text, tools=tools, provider=me["provider"], model=agent.resolve()[0] or "")
+            tools = [{"name": x["name"], "brief": agent_core.brief(x.get("input"))[:80], "error": x.get("error", False)}
+                     for x in agent.parts if x["type"] == "tool"][:40]
+            shown = PLAN_BLOCK.sub("（这里提交了执行计划，见计划卡片和上方计划栏）", text) if blocks and duty(me) == "plan" else text
+            entry = append(self.rid, mid, shown, tools=tools, provider=me["provider"], model=agent.resolve()[0] or "")
             self.out({"type": "said", "entry": entry})
         record(self.rid, {"kind": "turn", "member": mid, "name": me["name"], "provider": me["provider"],
-                          "model": agent.resolve()[0] or "", "round": round_no,
+                          "model": agent.resolve()[0] or "", "round": round_no, "started": started,
+                          "with": [n["name"] for n in room["members"] if n["id"] in partners],
                           "status": "pass" if passed else status, "detail": detail,
                           "parts": [p for p in agent.parts if p["type"] in ("text", "tool")],
                           "said": entry["seq"] if entry else None})
+        if status in ("ok", "cut") and (blocks or marks):   # after its turn, so the record keeps the order
+            self.plan_from(me, blocks, marks)
         if self._news:
-            self._news.put("news")
+            called = mentioned(room, text) if entry else []
+            self._news.put(("asked", [(i, me["name"], text) for i in called]) if called else "news")
         if passed:
             self.out({"type": "pass", "member": mid})
             return "pass"
@@ -666,6 +1057,24 @@ class Discussion:
         if status == "stopped":
             return "stopped"
         return "said" if text else "pass"
+
+    def plan_from(self, me, blocks, marks):
+        """What a turn's words did to the plan: a <plan> block submits, <done> marks steps."""
+        before = len(read_log(self.rid))
+        if blocks:
+            if len(blocks) > 1 and duty(me) == "plan":
+                append(self.rid, me["id"], f"{me['name']} 一次写了 {len(blocks)} 个 <plan> 块，只收下最后一个。", kind="note")
+            p, msg = submit_plan(self.rid, me["id"], blocks[-1])
+            if not p:
+                append(self.rid, me["id"], msg, kind="note")
+        if marks:
+            p, msg = mark_plan(self.rid, me["name"], marks, mid=me["id"])
+            if not p and msg:
+                append(self.rid, me["id"], msg, kind="note")
+        for e in read_log(self.rid)[before:]:   # what this did, not what others said meanwhile
+            if e["from"] == me["id"] and e.get("kind") in ("note", "plan"):
+                self.out({"type": "said", "entry": e})
+        self.out({"type": "plan", "plan": plan(self.rid)})
 
     # ---------- watching ----------
 
@@ -679,13 +1088,20 @@ class Discussion:
                 except queue.Empty:
                     break
             done = None in items
-            asked = {i for x in items if isinstance(x, tuple) for i in x[1]}
+            asked = {}
+            for x in items:
+                if isinstance(x, tuple):
+                    for wid, who, text in x[1]:
+                        asked.setdefault(wid, []).append((who, text))
             room = get(self.rid)
             for m in room["members"] if room else []:
                 if m.get("watch") and not self.stopping:
-                    self.watch_turn(m["id"], m["id"] in asked)
+                    self.watch_turn(m["id"])                     # what happened goes in the record first
+                    if m["id"] in asked and not self.stopping:   # then whoever asked gets an answer
+                        self.watch_turn(m["id"], asked[m["id"]])
 
-    def watch_turn(self, mid, answer=False, retried=False):
+    def watch_turn(self, mid, answer=None, retried=False):
+        """answer: the questions put to it, [(who, text)]; none, and it writes the record."""
         room = get(self.rid)
         me = next((m for m in room["members"] if m["id"] == mid), None)
         if not me:
@@ -702,12 +1118,18 @@ class Discussion:
             self.out({"type": "text", "member": mid, "text": t})
         # it watches and doesn't touch; nothing it does may wait for an answer, or the room would wait with it
         agent = self._agent(me, "plan", watch_system_prompt(room, me), on_text, asks=False)
-        status, detail = self._go(me, agent, watch_prompt(room, me, entries, answer))
+        if not answer:
+            prompt = watch_prompt(room, me, entries, False)
+        elif me.get("session"):      # it has seen everything already, in its session
+            prompt = answer_prompt(answer)
+        else:                         # asked before it had a session: everything first
+            prompt = watch_prompt(room, me, read_activity(self.rid), False).rsplit("\n---\n", 1)[0] + "\n\n" + answer_prompt(answer)
+        status, detail = self._go(me, agent, prompt)
         if status == "no_conversation" and not retried:
             set_member(self.rid, mid, session=None)
             return self.watch_turn(mid, answer, retried=True)
         text = "".join(said).strip()
-        if status == "ok":
+        if status == "ok" and not answer:
             set_member(self.rid, mid, watched=last)
         if status == "ok" and is_pass(text):
             self.out({"type": "pass", "member": mid, "quiet": True})

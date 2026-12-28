@@ -652,6 +652,7 @@ class Room {
     }
     if (m.type === "send") return this.send(m.text, m.to);
     if (m.type === "stop") { if (this.child) this.child.kill("SIGTERM"); return; }
+    if (m.type === "skip") { if (this.child) this.child.stdin.write(JSON.stringify({ type: "skip", member: m.member }) + "\n"); return; }
     if (m.type === "permissionAnswer") { const { type, ...reply } = m; if (this.child) this.child.stdin.write(JSON.stringify(reply) + "\n"); return; }
     if (m.type === "permission") return Chat.prototype.setPermission.call(this, m.mode);
     if (m.type === "viewChange") return Chat.prototype.viewChange.call(this, m);
@@ -665,6 +666,21 @@ class Room {
     }
     if (m.type === "connections") return vscode.commands.executeCommand("carnot.connections");
     if (m.type === "copy") return vscode.env.clipboard.writeText(m.text);
+    if (m.type === "planSet" || m.type === "planMark") return this.planChange(m);
+  }
+
+  /** The user's say on the plan: works while a discussion runs too; members see it on their next turn. */
+  async planChange(m) {
+    if (!this.room) return;
+    const id = this.room.id;
+    let r = null;    // the last thing it said, the reason why too if it refused
+    const [args, input] = m.type === "planSet"
+      ? [["plan-set", id], { status: m.status, version: m.version }] : [["plan-mark", id], { steps: m.steps, done: m.done }];
+    await agent(args, { input: JSON.stringify(input), onEvent: e => { r = e; } }).catch(() => {});
+    if (!r || r.type !== "plan") return this.post({ type: "error", text: (r && r.text) || "计划没改成" });
+    this.room.plan = r.plan;
+    this.post({ type: "planUpdate", plan: r.plan, log: r.log });
+    if (m.then && !this.child) return this.send(`执行计划 v${r.plan.version} 已批准，请执行单元按计划开始执行。`, null);
   }
 
   confirmBypass() { return Chat.prototype.confirmBypass.call(this); }

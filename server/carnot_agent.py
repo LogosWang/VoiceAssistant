@@ -120,16 +120,21 @@ def room_run(args):
         waiting.pop(request["id"], None)
         return answer or {"allow": False, "message": "没有人回答这个确认。"}
     first = json.loads(sys.stdin.readline() or "{}")
+    talk = None
     def read_answers():
         for line in sys.stdin:
             with contextlib.suppress(ValueError):
                 a = json.loads(line)
+                if a.get("type") == "skip":       # one member's turn ends; the rest go on
+                    if talk:
+                        talk.skip(a.get("member"))
+                    continue
                 waiting.setdefault(a.get("id"), queue.SimpleQueue()).put(a)
         gone.set()
         for q in list(waiting.values()):
             q.put(None)
-    threading.Thread(target=read_answers, daemon=True).start()
     talk = room.Discussion(args.room, args.cwd, args.permission, emit, ask)
+    threading.Thread(target=read_answers, daemon=True).start()
     def stop(*_):
         talk.stop()
         for q in list(waiting.values()):
@@ -170,6 +175,16 @@ def room_command(args):
         elif args.action == "room-say":
             d = json.loads(sys.stdin.read() or "{}")
             out(type="said", entry=room.say(args.id, d.get("text", "").strip(), d.get("to") or None))
+        elif args.action == "plan-set":       # the user: approve or abandon
+            d = json.loads(sys.stdin.read() or "{}")
+            room.set_plan_status(args.id, d.get("status"), d.get("version"))
+            out(type="plan", plan=room.plan(args.id), log=room.read_log(args.id))
+        elif args.action == "plan-mark":      # the user marks steps themselves
+            d = json.loads(sys.stdin.read() or "{}")
+            p, msg = room.mark_plan(args.id, "用户", [int(n) for n in d.get("steps") or []], bool(d.get("done", True)))
+            if not p:
+                raise ValueError(msg)
+            out(type="plan", plan=room.plan(args.id), log=room.read_log(args.id))
         elif args.action == "room-clear":
             out(type="room", room=room.clear_log(args.id), log=[])
         elif args.action == "role-save":
@@ -253,7 +268,7 @@ def main():
     ri.add_argument("--cwd", default=os.path.expanduser("~"))
     sub.add_parser("role-save")
     sub.add_parser("role-delete").add_argument("id")
-    for name in ("room-get", "room-update", "room-say", "room-clear", "room-delete"):
+    for name in ("room-get", "room-update", "room-say", "room-clear", "room-delete", "plan-set", "plan-mark"):
         sub.add_parser(name).add_argument("id")
     sub.add_parser("schedule-list")
     sub.add_parser("schedule-add").add_argument("task")
@@ -297,7 +312,7 @@ def main():
         run(args)
     elif args.action == "room-run":
         room_run(args)
-    elif args.action.startswith(("room-", "role-")):
+    elif args.action.startswith(("room-", "role-", "plan-")):
         room_command(args)
     elif args.action == "status":
         out(**providers.statuses())

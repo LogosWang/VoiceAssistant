@@ -4,8 +4,10 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
+import threading
 import time
 
 import attachments
@@ -17,6 +19,7 @@ import remote
 import shared
 
 MAX_OUTPUT = 30000     # characters of a tool's output kept for showing
+STOP_GRACE = 5         # seconds a stopped CLI gets to exit before it's killed
 AUTH_ERROR = re.compile(r"/login|authentication_failed|not logged in|oauth token|\b401\b|unauthori[sz]ed"
                         r"|api key not valid|invalid api key|auth method", re.I)
 # The vendor lists a model the account's plan doesn't include. Claude Code calls that an
@@ -382,7 +385,8 @@ class Agent:
         errf = tempfile.TemporaryFile(mode="w+")
         self.proc = subprocess.Popen(self.command(list(dirs)), cwd=self.workdir, text=True, bufsize=1,
                                      env=providers.apply_env(self.provider, self.resolve()[0]), stdin=subprocess.PIPE,
-                                     stdout=subprocess.PIPE, stderr=errf)
+                                     stdout=subprocess.PIPE, stderr=errf,
+                                     start_new_session=True)   # its own group, so stop() reaches what it started
         stays_open = self.on_permission and p["engine"] == "claude"
         self.proc.stdin.write(self._prompt(text))  # via stdin so the prompt can't be parsed as a flag
         if stays_open:
@@ -444,9 +448,23 @@ class Agent:
         return text, [*dirs, *allowed]
 
     def stop(self):
+        """Ends the CLI and whatever it started. Asked nicely first; what's still there after a grace
+        period is killed, since a process left holding the output would keep the turn from ending."""
         self.stopping = True
-        if self.proc and self.proc.poll() is None:
-            self.proc.terminate()
+        p = self.proc
+        if p and p.poll() is None:
+            self._signal(p, signal.SIGTERM)
+            threading.Timer(STOP_GRACE, lambda: self._signal(p, signal.SIGKILL)).start()
+
+    @staticmethod
+    def _signal(p, sig):
+        try:
+            os.killpg(p.pid, sig)          # the group is the CLI's own: start_new_session
+        except (ProcessLookupError, PermissionError):
+            pass
+        except OSError:
+            if p.poll() is None:
+                p.send_signal(sig)
 
 
 def result_text(content):
