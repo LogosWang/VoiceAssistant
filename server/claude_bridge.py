@@ -207,14 +207,7 @@ class ClaudeBridge:
                        capture_output=True, timeout=LOGIN_TIMEOUT)
 
     def sign_out(self, pid):
-        if pid == "claude":
-            subprocess.run(["claude", "auth", "logout"], capture_output=True)
-        elif pid == "chatgpt":
-            subprocess.run(["codex", "logout"], capture_output=True)
-        elif pid == "gemini":
-            path = os.path.expanduser("~/.gemini/oauth_creds.json")
-            if os.path.exists(path):
-                os.remove(path)
+        providers.sign_out(pid)
 
     def _speak(self, sentence):
         if self._muted:

@@ -26,13 +26,16 @@ KEYCHAIN = "carnot-voice"
 PATH_CACHE_SECONDS = 86400
 MIRROR_FILE = os.path.join(HERE, "mirror.json")   # only the China edition has it
 CLAUDE_CODE = "@anthropic-ai/claude-code"
+AGY_PACKAGE = "antigravity-cli"       # not on npm: Google's own installer, see cli_install.py
+AGY_INSTALLER = "https://antigravity.google/cli/install.sh"
 
 PROVIDERS = {
     "claude": {"name": "Claude", "engine": "claude", "cli": "claude", "login": True, "package": CLAUDE_CODE, "key_env": "ANTHROPIC_API_KEY",
                "key_url": "https://console.anthropic.com/settings/keys"},
     "chatgpt": {"name": "ChatGPT", "engine": "codex", "cli": "codex", "login": True, "package": "@openai/codex",
                 "key_env": "CODEX_API_KEY", "key_url": "https://platform.openai.com/api-keys"},
-    "gemini": {"name": "Gemini", "engine": "gemini", "cli": "gemini", "login": True, "package": "@google/gemini-cli",
+    # Google stopped serving personal accounts in Gemini CLI (2026-06-18); Antigravity CLI took its place
+    "gemini": {"name": "Gemini", "engine": "antigravity", "cli": "agy", "login": True, "package": AGY_PACKAGE,
                "key_env": "GEMINI_API_KEY", "key_url": "https://aistudio.google.com/apikey"},
     "zcode": {"name": "ZCode", "engine": "claude", "cli": "claude", "login": False, "package": CLAUDE_CODE, "key_env": "ANTHROPIC_AUTH_TOKEN",
               "endpoints": [("https://api.z.ai/api/anthropic", "海外 Z.ai"), ("https://open.bigmodel.cn/api/anthropic", "国内智谱")],
@@ -223,8 +226,6 @@ def env(pid, model=None):
         out[p["key_env"]] = key
         if pid == "chatgpt":
             out["OPENAI_API_KEY"] = key
-        if pid == "gemini":
-            out["GEMINI_CLI_HOME"] = gemini_key_home()
     if p.get("base_url") or p.get("endpoints"):
         out["ANTHROPIC_BASE_URL"] = base_url(pid)
         out["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
@@ -281,7 +282,9 @@ def login_command(pid):
 
 
 def open_terminal(command):
-    """For a CLI whose sign-in only works in its own interactive screen (Gemini)."""
+    """For a CLI whose sign-in only works in its own interactive screen (Antigravity, for Gemini)."""
+    if command == "agy":
+        forget_agy_sign_in()       # look again once they're back
     fd, path = tempfile.mkstemp(suffix=".command", prefix="carnot-")
     with os.fdopen(fd, "w") as f:
         f.write(f"#!/bin/zsh -l\n{command}\n")
@@ -298,9 +301,47 @@ def logged_in(pid):
             return False
     if pid == "chatgpt" and shutil.which("codex"):
         return subprocess.run(["codex", "login", "status"], capture_output=True).returncode == 0
-    if pid == "gemini":
-        return _gemini_signed_in()
+    if pid == "gemini" and shutil.which("agy"):
+        return agy_signed_in()
     return False
+
+
+AGY_SIGNED_IN = os.path.join(CARNOT_HOME, "agy_signed_in")
+AGY_CHECK_SECONDS = 600
+
+
+def agy_signed_in(fresh=False):
+    """agy keeps its sign-in to itself; listing the models works only when signed in. That takes
+    a few seconds, so the answer is kept a while; signing in or out clears it."""
+    if not fresh:
+        with contextlib.suppress(OSError, ValueError):
+            if time.time() - os.path.getmtime(AGY_SIGNED_IN) < AGY_CHECK_SECONDS:
+                return open(AGY_SIGNED_IN).read().strip() == "yes"
+    try:
+        r = subprocess.run(["agy", "models"], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+        yes = r.returncode == 0 and "sign in" not in (r.stdout + r.stderr).lower()
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    with contextlib.suppress(OSError):
+        with open(AGY_SIGNED_IN, "w") as f:
+            f.write("yes" if yes else "no")
+    return yes
+
+
+def forget_agy_sign_in():
+    with contextlib.suppress(OSError):
+        os.remove(AGY_SIGNED_IN)
+
+
+def sign_out(pid):
+    if pid == "claude":
+        subprocess.run(["claude", "auth", "logout"], capture_output=True)
+    elif pid == "chatgpt":
+        subprocess.run(["codex", "logout"], capture_output=True)
+    elif pid == "gemini":
+        if shutil.which("agy"):
+            subprocess.run(["agy", "logout"], capture_output=True, stdin=subprocess.DEVNULL, timeout=30)
+        forget_agy_sign_in()
 
 
 def statuses():

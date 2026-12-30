@@ -177,6 +177,19 @@ def _ask_gemini(pid):
     return [_item(*GEMINI_ALIASES[0]), *items], GEMINI_ALIASES[0][0]
 
 
+def _ask_antigravity(pid):
+    """What the signed-in account may use, as agy lists it: an id and a name a line."""
+    r = subprocess.run(["agy", "models"], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+    if r.returncode != 0:
+        return [], None
+    items = []
+    for line in r.stdout.splitlines():
+        mid, _, name = line.partition("\t")
+        if SAFE_ID.fullmatch(mid.strip()) and name.strip():
+            items.append(_item(mid.strip(), name.strip()))
+    return items, items[0]["id"] if items else None
+
+
 def _nearest(effort, allowed):
     above = EFFORTS[EFFORTS.index(effort):]
     return next((e for e in above if e in allowed), next((e for e in reversed(EFFORTS) if e in allowed), "high"))
@@ -254,7 +267,7 @@ def _usable(pid):
 def refresh(pid):
     """Asks the vendor. A failed ask keeps the list we have. Returns whether anything changed."""
     engine = providers.PROVIDERS[pid]["engine"]
-    ask = {"codex": _ask_codex, "gemini": _ask_gemini}.get(engine) or (_ask_claude if pid == "claude" else _ask_compatible)
+    ask = {"codex": _ask_codex, "gemini": _ask_gemini, "antigravity": _ask_antigravity}.get(engine) or (_ask_claude if pid == "claude" else _ask_compatible)
     try:
         items, default = ask(pid)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
@@ -337,6 +350,8 @@ def resolve(pid):
     p = providers.PROVIDERS[pid]
     if not model and (p.get("base_url") or p.get("endpoints")):  # Claude Code has no default of its own for these
         model = default_id or p["model"]
+    if not model and p["engine"] == "antigravity":   # its own default may not be the one the menu shows
+        model = default_id
     return model, (active.get("mapped") or {}).get(shown, shown)
 
 

@@ -21,7 +21,7 @@ import shared
 MAX_OUTPUT = 30000     # characters of a tool's output kept for showing
 STOP_GRACE = 5         # seconds a stopped CLI gets to exit before it's killed
 AUTH_ERROR = re.compile(r"/login|authentication_failed|not logged in|oauth token|\b401\b|unauthori[sz]ed"
-                        r"|api key not valid|invalid api key|auth method", re.I)
+                        r"|api key not valid|invalid api key|auth method|please sign in|auth error", re.I)
 # The vendor lists a model the account's plan doesn't include. Claude Code calls that an
 # authentication failure, but the key is fine.
 MODEL_DENIED = re.compile(r"do not have permission to access ([\w.\-]+)", re.I)
@@ -169,6 +169,20 @@ class Agent:
                 if mode == "auto" and not sid:  # a resumed session doesn't take this flag
                     cmd.append("--approve-for-me")
             return cmd + ["-"]
+        if p["engine"] == "antigravity":
+            # the prompt comes on stdin as one event, so nothing in it can be read as a flag
+            cmd = [cli, "--print=", "--input-format", "stream-json", "--output-format", "stream-json"]
+            if mode == "bypassPermissions":
+                cmd.append("--dangerously-skip-permissions")
+            else:      # it can't ask from here: what a mode doesn't allow is turned down, and said so
+                cmd += ["--mode", {"plan": "plan", "acceptEdits": "accept-edits"}.get(mode, "auto")]
+                if mode == "auto":
+                    cmd.append("--sandbox")     # its auto runs commands in a sandbox, not unchecked
+            if model:
+                cmd += ["--model", model]
+            for d in [os.path.expanduser(d) for d in self.add_dirs] + dirs:
+                cmd += ["--add-dir", d]
+            return cmd + (["--conversation", sid] if sid else [])
         if p["engine"] == "gemini":
             cmd = [cli, "-p", "", "--output-format", "stream-json", "--skip-trust"]
             if model:
@@ -231,7 +245,10 @@ class Agent:
                          "请直接告诉用户：在远程窗口里请换用 Claude、ChatGPT 或其他基于 Claude Code 的连接。")
         if not self.session and self.system:
             parts.insert(0, self.system)
-        return "\n\n".join(p for p in parts if p) + f"\n\n# 用户的消息\n{text}"
+        whole = "\n\n".join(p for p in parts if p) + f"\n\n# 用户的消息\n{text}"
+        if providers.PROVIDERS[self.provider]["engine"] == "antigravity":
+            return json.dumps({"event": "user", "message": {"role": "user", "content": whole}}, ensure_ascii=False) + "\n"
+        return whole
 
     # ---------- events per CLI ----------
 
@@ -349,6 +366,44 @@ class Agent:
             stats = ev.get("stats") or {}
             self._usage(input=stats.get("input_tokens"), output=stats.get("output_tokens"), context=stats.get("input_tokens"), done=True)
 
+    def _antigravity_event(self, ev, st):
+        kind = ev.get("event")
+        if kind == "init":
+            self._saw_session(ev.get("conversation_id"))
+            return
+        if kind == "step_update":
+            s = ev.get("step_update") or {}
+            if s.get("step_type") == "agent_response" and s.get("text_delta"):
+                self.on_text(s["text_delta"])
+            elif s.get("step_type") == "tool":
+                info = s.get("tool_info") or {}
+                tid = f"{s.get('conversation_id')}:{s.get('step_index')}"
+                if s.get("state") == "ACTIVE" and tid not in st.setdefault("tools", set()):
+                    st["tools"].add(tid)
+                    self.log(f"[agy] tool {s.get('tool_name', '')}")
+                    self._tool_start(tid, s.get("tool_name") or info.get("name") or "tool", info.get("parameters"))
+                elif s.get("state") in ("DONE", "ERROR"):
+                    if tid not in st.setdefault("tools", set()):
+                        st["tools"].add(tid)
+                        self._tool_start(tid, s.get("tool_name") or info.get("name") or "tool", info.get("parameters"))
+                    err = info.get("error") or {}
+                    # agy's stream says what a tool was given, not what came back
+                    self._tool_end(tid, err.get("message", "") if err else "", s.get("state") == "ERROR")
+            return
+        if kind == "result":
+            r = ev.get("result") or {}
+            self.on_flush()
+            denied = r.get("denied_actions") or []
+            if denied:
+                names = "、".join(dict.fromkeys(d.get("display_name") or d.get("action", "") for d in denied))
+                self.on_text(f"\n\n（Antigravity 在当前权限模式下没法问你，所以拒绝了这些操作：{names}。"
+                             "需要的话请在权限里换成更宽的模式再试。）")
+            if r.get("status") != "SUCCESS":
+                st["failed"] = str(r.get("error") or r.get("finished_reason") or r)[:300]
+            self.log(f"[agy] {r.get('status')} in {time.time() - st['t0']:.0f}s")
+            u = r.get("usage") or {}
+            self._usage(input=u.get("input_tokens"), output=u.get("output_tokens"), context=u.get("input_tokens"), done=True)
+
     # ---------- a turn ----------
 
     def run(self, text, dirs=()):
@@ -419,10 +474,10 @@ class Agent:
         rc = self.proc.wait()
         errf.seek(0)
         err = errf.read().strip()
-        if "IneligibleTierError" in err:
-            providers.gemini_refused()
-            return "failed", ("Google 不再允许免费个人账号通过 Gemini CLI 使用，所以网页登录成功了也连不上。"
-                              "请在连接设置里填 Gemini API Key（aistudio.google.com/apikey）。")
+        if "IneligibleTierError" in err or "no longer supported for Gemini Code Assist" in err:
+            providers.gemini_refused()   # then it shows as not signed in, until a new sign-in
+            return "failed", ("Google 已停止让个人 Google 账号通过 Gemini CLI 使用 Gemini，所以网页登录成功了也连不上。"
+                              "请在连接设置里填 Gemini API Key（aistudio.google.com/apikey）；用公司的 Google Cloud 账号则要设好项目。")
         denied = st.get("denied") or (MODEL_DENIED.search(err) or [None, None])[1]
         if denied:
             self.session = before
@@ -433,7 +488,7 @@ class Agent:
             return "auth", err[-300:]
         if stopped:
             return "stopped", ""
-        if "No conversation found" in err:
+        if "No conversation found" in err or re.search(r'conversation "[^"]*" not found', err + st.get("failed", "")):
             return "no_conversation", err[-300:]
         if st.get("failed") or rc != 0:
             return "failed", f"exit {rc}: {st.get('failed', '')} {err[-300:]}".strip()

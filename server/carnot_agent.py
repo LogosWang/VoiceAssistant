@@ -376,14 +376,7 @@ def main():
                                 capture_output=True, timeout=600).returncode
             out(type="ok" if rc == 0 else "failed", rc=rc)
     elif args.action == "logout":
-        if args.provider == "claude":
-            subprocess.run(["claude", "auth", "logout"], capture_output=True)
-        elif args.provider == "chatgpt":
-            subprocess.run(["codex", "logout"], capture_output=True)
-        elif args.provider == "gemini":
-            path = os.path.expanduser("~/.gemini/oauth_creds.json")
-            if os.path.exists(path):
-                os.remove(path)
+        providers.sign_out(args.provider)
         out(type="ok")
 
 

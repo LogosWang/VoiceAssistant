@@ -66,7 +66,20 @@ def _native(m):
 
 def needs_node(pid):
     m = mirror()
-    return not (m and providers.PROVIDERS[pid]["package"] == providers.CLAUDE_CODE)
+    package = providers.PROVIDERS[pid]["package"]
+    return package != providers.AGY_PACKAGE and not (m and package == providers.CLAUDE_CODE)
+
+
+def _agy():
+    """Google's installer: it checks what it downloads and puts agy in ~/.local/bin."""
+    script = subprocess.run(["/usr/bin/curl", "-fsSL", providers.AGY_INSTALLER], capture_output=True, text=True, timeout=120)
+    if script.returncode != 0 or not script.stdout.startswith("#!"):
+        return False, f"could not fetch the installer: {script.stderr.strip()[-200:]}"
+    r = subprocess.run(["/bin/bash", "-s"], input=script.stdout, capture_output=True, text=True, timeout=900)
+    providers.fix_path(fresh=True)
+    if r.returncode != 0 or not shutil.which("agy"):
+        return False, f"exit {r.returncode} {(r.stderr or r.stdout)[-300:]}"
+    return True, "agy from antigravity.google"
 
 
 def node_url():
@@ -79,6 +92,8 @@ def install(pid):
     m = mirror()
     package = providers.PROVIDERS[pid]["package"]
     try:
+        if package == providers.AGY_PACKAGE:
+            return _agy()
         if not needs_node(pid):
             return _native(m)
         if not shutil.which("npm"):
