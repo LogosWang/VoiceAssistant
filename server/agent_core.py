@@ -171,7 +171,9 @@ class Agent:
             return cmd + ["-"]
         if p["engine"] == "antigravity":
             # the prompt comes on stdin as one event, so nothing in it can be read as a flag
-            cmd = [cli, "--print=", "--input-format", "stream-json", "--output-format", "stream-json"]
+            # its own language server, not the shared one: the turn must end when this process is stopped,
+            # not carry on out of reach in a server that outlives it
+            cmd = [cli, "--print=", "--input-format", "stream-json", "--output-format", "stream-json", "--no-server"]
             if mode == "bypassPermissions":
                 cmd.append("--dangerously-skip-permissions")
             else:      # it can't ask from here: what a mode doesn't allow is turned down, and said so

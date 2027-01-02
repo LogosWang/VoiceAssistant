@@ -348,6 +348,7 @@ function drawMembers() {
     card.innerHTML = `<div class="mname"></div><div class="mline"></div>`;
     card.querySelector(".mname").textContent = m.name + (m.title ? `　${m.title}` : "");
     if (DUTY_TAGS[m.duty]) { const t = document.createElement("span"); t.className = "wtag duty"; t.textContent = DUTY_TAGS[m.duty][0]; t.title = DUTY_TAGS[m.duty][1]; card.querySelector(".mname").append(t); }
+    if (m.watch && (m.triggers || "").trim()) { const t = document.createElement("span"); t.className = "wtag alarm"; t.textContent = m.on_trigger === "pause" ? "⚠ 触发暂停" : "⚠ 触发发言"; t.title = "触发条件：\n" + m.triggers; card.querySelector(".mname").append(t); }
     if (m.watch) { const t = document.createElement("span"); t.className = "wtag"; t.textContent = "旁听"; t.title = "不参与轮流发言；每个成员说完后，它都能看到这段时间里的全部发言和操作"; card.querySelector(".mname").append(t); }
     card.querySelector(".mline").textContent = memberLine(m);
     card.title = m.role || "";
@@ -447,6 +448,14 @@ function drawEntry(e) {
     const b = document.createElement("div"); b.className = "body"; b.innerHTML = markdown(e.text);
     d.append(sum, b); place(d); return d;
   }
+  if (e.kind === "alert") {     // a watcher saw what it was told to look out for
+    const d = document.createElement("div"); d.className = "msg alert"; d.style.borderLeftColor = colorOf(e.from);
+    const h = document.createElement("div"); h.className = "who";
+    const b = document.createElement("b"); b.textContent = "⚠️ " + ((member(e.from) || {}).name || e.name) + " 发出警报"; h.append(b);
+    if (e.pause) { const s = document.createElement("span"); s.textContent = "　讨论暂停"; h.append(s); }
+    const body = document.createElement("div"); body.className = "body"; body.innerHTML = markdown(e.text);
+    d.append(h, body); place(d); return d;
+  }
   if (e.kind === "plan") {      // what the architect submitted, as it was then; the panel above has it now
     const d = document.createElement("details"); d.className = "planLine"; d.open = true; d.style.borderLeftColor = colorOf(e.from);
     const sum = document.createElement("summary");
@@ -500,6 +509,7 @@ function onEvent(e) {
   if (e.type === "said") {
     entries.push(e.entry);
     if (e.entry.kind === "minutes") { watching.delete(e.entry.from); drawEntry(e.entry); drawStatus(); scroll(); return; }
+    if (e.entry.kind === "alert") { watching.delete(e.entry.from); drawEntry(e.entry); drawStatus(); follow = true; scroll(); return; }
     const r = e.entry.from !== "user" && live[e.entry.from];
     if (r) {        // the bubble already shows it: keep its tool cards, settle the text
       r.text.innerHTML = markdown(e.entry.text); r.dots.remove(); r.el.classList.remove("live");
@@ -545,11 +555,12 @@ function onEvent(e) {
     const n = document.createElement("div"); n.className = "note err"; n.textContent = `${(member(e.member) || {}).name || "成员"} 这次没能发言：${e.detail}`; place(n); scroll(); drawStatus(); return;
   }
   if (e.type === "checkpoint") { addChanges({ box: logEl }, e); return; }
+  if (e.type === "paused") { status = "警报：等当前发言结束后暂停"; drawStatus(); return; }
   if (e.type === "plan") { if (room) { room.plan = e.plan; drawPlan(); } return; }
   if (e.type === "done") {
     for (const r of Object.values(live)) { r.dots.remove(); r.el.classList.remove("live"); }
     live = {}; watching.clear(); dropPending();
-    status = e.status === "stopped" ? "已停止" : e.status === "failed" ? "出错：" + (e.detail || "") : "";
+    status = e.status === "stopped" ? "已停止" : e.status === "paused" ? "已因警报暂停，发消息继续" : e.status === "failed" ? "出错：" + (e.detail || "") : "";
     drawStatus();
   }
 }
@@ -701,6 +712,9 @@ function editMember(m) {
   prov.onchange = () => fillModels(false);
   model.onchange = () => fillEfforts(false);
   fillModels(true);
+  // the list as it is now, not as it was when the page opened: new models show up as they arrive
+  refillModels = () => { if (!$("modal").hidden && document.contains(model)) { const v = model.value; m.model = v; fillModels(true); } };
+  vs.postMessage({ type: "reloadModels" });
   const tpl = select([["", "选一个角色模板…"], ...roles.map(r => [r.id, r.name]), ["__new", "＋ 新建角色模板…"]], "");
   const title = document.createElement("input"); title.value = m.title || ""; title.placeholder = "角色名，比如：架构师（可留空）";
   const role = document.createElement("textarea"); role.rows = 4; role.value = m.role || ""; role.placeholder = "这个成员负责什么、站在什么立场、说话风格……成员只会看到这里写的描述";
@@ -717,7 +731,14 @@ function editMember(m) {
   const watchText = document.createElement("span");
   watchText.innerHTML = "<b>旁听记录</b>：不参与轮流发言。每个成员说完、或你发消息后，它都会收到这段时间里的全部内容——每个人说的话、运行的命令、读写和编辑的文件、工具的输入和输出——按它的角色描述来记录。它只读，不改文件，不占轮次；写的记录所有成员都能看到，也会追加到记录文件。任何人（你或其他成员）@ 它，它都会单独回答。";
   watch.append(watchBox, watchText);
-  const syncDuty = () => { dutySel.disabled = watchBox.checked; if (watchBox.checked) dutySel.value = ""; };
+  const trig = document.createElement("textarea"); trig.rows = 3; trig.value = m.triggers || "";
+  trig.placeholder = "要它盯住的情况，一行一条，比如：\n有人删除或覆盖了文件\n测试或命令运行失败\n执行单元做了已批准计划以外的事";
+  const onTrig = select([["say", "公开发一条警报，讨论继续"], ["pause", "发警报，并在下一位发言前暂停讨论"]], m.on_trigger || "say");
+  const trigBox = document.createElement("div"); trigBox.className = "trigbox";
+  const trigHint = document.createElement("div"); trigHint.className = "hint";
+  trigHint.textContent = "它每看完一段就会对照这些条件，有确凿依据时发一条醒目的警报，所有人都能看到，可以 @ 要处理的人。由模型判断，可能漏报或误报；它在旁边并行看，警报会比事情稍晚一点。留空就只记录。";
+  trigBox.append(field("触发条件", trig), field("触发后", onTrig), trigHint);
+  const syncDuty = () => { dutySel.disabled = watchBox.checked; if (watchBox.checked) dutySel.value = ""; trigBox.hidden = !watchBox.checked; };
   watchBox.onchange = syncDuty; syncDuty();
   const saveTpl = document.createElement("button"); saveTpl.className = "link"; saveTpl.textContent = "把这个角色存为模板";
   saveTpl.onclick = () => {
@@ -727,7 +748,7 @@ function editMember(m) {
     saveTpl.textContent = same ? "已更新模板" : "已存为模板";
   };
   body.append(field("名字", name), field("连接", prov), field("模型", model), effortField,
-              field("角色模板", tpl), field("角色", title), field("角色描述", role), saveTpl, dutyField, dutyHint, watch);
+              field("角色模板", tpl), field("角色", title), field("角色描述", role), saveTpl, dutyField, dutyHint, watch, trigBox);
   const isLocal = pid => !!(providers.find(p => p.id === pid) || {}).local;
   const warn = document.createElement("div"); warn.className = "hint warn"; body.append(warn);
   const checkLocal = () => {
@@ -736,7 +757,8 @@ function editMember(m) {
   };
   prov.addEventListener("change", checkLocal); checkLocal();
   dialog(isNew ? "添加成员" : `编辑成员：${m.name}`, body, [["取消", "", closeDialog], [isNew ? "添加" : "保存", "main", () => {
-    const next = { ...m, name: name.value.trim(), provider: prov.value, model: model.value, effort: effortField.hidden ? "" : effort.value, title: title.value.trim(), role: role.value.trim(), watch: watchBox.checked, duty: watchBox.checked ? "" : dutySel.value };
+    const next = { ...m, name: name.value.trim(), provider: prov.value, model: model.value, effort: effortField.hidden ? "" : effort.value, title: title.value.trim(), role: role.value.trim(), watch: watchBox.checked, duty: watchBox.checked ? "" : dutySel.value,
+      triggers: watchBox.checked ? trig.value.trim() : "", on_trigger: onTrig.value };
     saveMembers(isNew ? [...room.members, next] : room.members.map(x => x.id === m.id ? next : x));
     closeDialog();
   }]]);
@@ -762,6 +784,7 @@ function editRole(r, back) {
   name.focus();
 }
 let pendingBack = null;
+let refillModels = () => {};
 
 function manageRoles() {
   const body = document.createElement("div"); body.className = "rolelist";
@@ -826,6 +849,7 @@ window.addEventListener("message", ({ data: m }) => {
   }
   else if (m.type === "room") { room = m.room; entries = m.log || []; to = []; status = ""; drawAll(); drawLog(); drawStatus(); }
   else if (m.type === "roomInfo") { room = m.room; drawAll(); }
+  else if (m.type === "models") { models = m.items || models; refillModels(); }
   else if (m.type === "event") onEvent(m.event);
   else if (m.type === "busy") setBusy(m.on);
   else if (m.type === "permission") { permission = m.mode; $("permission").value = m.mode; }

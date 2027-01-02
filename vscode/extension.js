@@ -120,6 +120,10 @@ class Chat {
       <link rel="stylesheet" href="${css}"></head><body><div id="log"></div><div id="bottom"></div>
       <script nonce="${nonce}" src="${js}"></script></body></html>`;
     view.webview.onDidReceiveMessage(m => this.handle(m).catch(e => this.post({ type: "error", text: e.message })));
+    // shown again: the lists may have changed meanwhile, in the app or at the vendor
+    const shown = () => { if (view.visible) this.reloadModels(true).catch(() => {}); };
+    if (view.onDidChangeVisibility) view.onDidChangeVisibility(shown);
+    else if (view.onDidChangeViewState) view.onDidChangeViewState(shown);
   }
 
   post(m) { if (this.host) this.host.webview.postMessage(m); }
@@ -148,6 +152,7 @@ class Chat {
     if (m.type === "provider") { this.provider = m.id; await this.context.globalState.update("provider", m.id); return this.refresh(); }
     if (m.type === "permission") return this.setPermission(m.mode);
     if (m.type === "setComputer") return this.showModels(await agentResult(["computer-set", m.mode]));
+    if (m.type === "reloadModels") return this.reloadModels(true);
     if (m.type === "setModel") return this.showModels(await agentResult(["model-set", m.provider, m.model || "", m.effort || ""]));
     if (m.type === "attach") return this.pick();
     if (m.type === "connections") return this.connections();
@@ -185,7 +190,12 @@ class Chat {
   }
 
   /** The app may have changed the choice: it lives in one place, for both. */
-  async reloadModels() { this.showModels(await agentResult(["models"])); }
+  async reloadModels(ask) {
+    this.showModels(await agentResult(["models"]));
+    if (!ask || Date.now() - (this.askedVendor || 0) < 60000) return;   // asking the vendor takes seconds
+    this.askedVendor = Date.now();
+    this.showModels(await agentResult(["models", "--refresh"]));
+  }
 
   /** Switching conversations changes none of what refresh() asks for, and asking takes seconds. */
   showConversation() { return this.status ? this.postState() : this.refresh(); }
@@ -667,6 +677,11 @@ class Room {
     if (m.type === "connections") return vscode.commands.executeCommand("carnot.connections");
     if (m.type === "copy") return vscode.env.clipboard.writeText(m.text);
     if (m.type === "planSet" || m.type === "planMark") return this.planChange(m);
+    if (m.type === "reloadModels") {        // a member being edited: the list as it is now
+      this.post({ type: "models", items: (await agentResult(["models"])).items });
+      const r = await agentResult(["models", "--refresh"]);
+      if (r) this.post({ type: "models", items: r.items });
+    }
   }
 
   /** The user's say on the plan: works while a discussion runs too; members see it on their next turn. */

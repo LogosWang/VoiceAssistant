@@ -110,3 +110,9 @@ details.minutesLine .body{margin-top:4px;font-size:var(--vscode-font-size)}
 details.planLine { border-left: 3px solid #888; padding: 4px 8px; margin: 6px 0; background: #8881; border-radius: 4px; }
 details.planLine summary { cursor: pointer; font-size: 12px; }
 .planText { white-space: pre-wrap; font-family: inherit; margin: 6px 0 2px; }
+
+/* a watcher's alarm */
+.msg.alert { border-left: 3px solid; background: color-mix(in srgb, var(--vscode-editorWarning-foreground, #d9a400) 12%, transparent); border-radius: 0 6px 6px 0; }
+.msg.alert .who b { color: var(--vscode-editorWarning-foreground, #d9a400); }
+.wtag.alarm { background: color-mix(in srgb, var(--vscode-editorWarning-foreground, #d9a400) 30%, transparent); }
+.trigbox { margin-top: 6px; }

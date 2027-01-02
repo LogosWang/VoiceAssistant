@@ -33,6 +33,7 @@ PASS = re.compile(r"^\s*\[?PASS\]?\s*[。.]?\s*$", re.I)
 CATCH_UP_CHARS = 40000                  # a member new to the room gets at most this much of the past
 IDLE_CHOICES = (0, 5, 10, 20, 30, 60)    # minutes with no sign of life before a turn counts as stuck; 0 never
 LIMIT_CHOICES = (0, 15, 30, 60, 120, 240)  # minutes one turn may take at most; 0 no limit
+ASK_EVERY = 3                           # seconds between a watcher's looks for questions sent in meanwhile
 GUARD_EVERY = 5                         # seconds between the watchdog's looks
 WATCH_INPUT_CHARS = 6000                # what a watcher is shown of one tool call's input
 WATCH_OUTPUT_CHARS = 4000               # and of its output; all of it is in activity.jsonl
@@ -150,6 +151,10 @@ def _clean_member(m, old=None):
            "title": str(m.get("title") or "")[:24],     # the role's name, as shown
            "role": str(m.get("role") or "")[:2000],     # what it is told the role is
            "watch": bool(m.get("watch")),               # takes no turns; sees every turn in full
+           # a watcher's own alarms: what to look out for, and whether the discussion stops for it
+           "triggers": "" if not m.get("watch") else str(m["triggers"] or "")[:1500] if "triggers" in m
+                       else old.get("triggers", ""),
+           "on_trigger": m["on_trigger"] if m.get("on_trigger") in ON_TRIGGER else old.get("on_trigger", "say"),
            "join": bool(m.get("join")),                 # speaks at the same time as the one before it
            # to the plan; a page from before plans sends none, and mustn't wipe it
            "duty": "" if m.get("watch") else (m["duty"] if m.get("duty") in DUTIES else "") if "duty" in m
@@ -340,6 +345,8 @@ def add_minutes(rid, name, text):
 
 PLAN_STATES = {"pending": "未批准", "approved": "已批准待执行", "done": "已执行", "abandoned": "废弃"}
 DUTIES = ("", "plan", "exec")
+ALERT_BLOCK = re.compile(r"<alert>(.*?)</alert>", re.S | re.I)
+ON_TRIGGER = ("say", "pause")          # on an alarm: say so; or say so and stop before the next speaker
 PLAN_BLOCK = re.compile(r"<plan>(.*?)</plan>", re.S | re.I)
 DONE_TAG = re.compile(r"<done>(.*?)</done>", re.S | re.I)
 PLAN_ITEM = re.compile(r"^(?:\*\*)?(?:(\d{1,3})\s*[.、:：)）]|第\s*(\d{1,3})\s*步\s*[.、:：]?)(?:\*\*)?\s*(\S.*)$")
@@ -353,10 +360,17 @@ def uncoded(text):
     return CODE.sub("", text or "")
 
 
+def blocks(pattern, text):
+    """What a tag encloses, whole, its code included; a tag that is itself quoted as code doesn't count."""
+    text = text or ""
+    quoted = [m.span() for m in CODE.finditer(text)]
+    return [m.group(1) for m in pattern.finditer(text) if not any(a <= m.start() < b for a, b in quoted)]
+
+
 def done_numbers(text):
     """<done>2</done>, <done>1, 3</done>, <done>4-6</done>: the step numbers, in order, once each."""
     out = []
-    for tag in DONE_TAG.findall(uncoded(text)):
+    for tag in blocks(DONE_TAG, text):
         for a, b in re.findall(r"(\d{1,3})(?:\s*[-~～–]\s*(\d{1,3}))?", tag):
             lo, hi = int(a), int(b or a)
             out += range(lo, min(hi, lo + 100) + 1) if hi >= lo else [lo]
@@ -611,7 +625,8 @@ def system_prompt(room, me):
     if any(m.get("watch") for m in room["members"]):
         lines.append("8. 标着“旁听”的成员不参与轮流发言，只在旁边看着每个人说的话和做的每个操作，并写下记录。"
                      "它的记录会以“【名字 的记录】”出现在新消息里，你可以直接据此核对别人说的和做的是否一致。"
-                     "对记录有不理解或需要细节的地方，在发言里写 @它的名字 提问，它会单独回答，你下次发言时能看到。")
+                     "对记录有不理解或需要细节的地方，在发言里写 @它的名字 提问，它会单独回答，你下次发言时能看到。"
+                     "旁听成员发现用户要它盯住的情况时，会发一条“【名字 的警报】”；看到了先回应警报，尤其是 @ 到你的。")
     lines += plan_rules(room, me)
     return "\n".join(lines)
 
@@ -671,6 +686,17 @@ def watch_system_prompt(room, me):
 5. 有人 @ 你提问时，你会单独收到问题，到时根据你看到的全部内容回答。记录的时候不用回答问题。
 6. 执行计划的提交、批准、步骤标记和废弃也会作为单独一段出现在材料里，照实记下是谁、在什么时候、改成了什么状态。
 7. 你是只读的，不要修改项目文件。需要核对时可以读取文件；所有操作的完整原始记录在 {activity_path(room['id'])}（每行一条 JSON，字段 aseq 是编号）。""")
+    if (me.get("triggers") or "").strip():
+        stop = "讨论会在下一位发言前暂停，等用户处理" if me.get("on_trigger") == "pause" else "讨论照常继续"
+        lines.append(f"""
+## 触发条件
+用户要你在记录的同时盯住下面这些情况：
+{me['triggers'].strip()}
+
+处理每批材料时，先照常写记录；如果材料里出现了符合上面任一条件的情况，再在回复最后另写一个 <alert> … </alert> 块。块里写清楚：触发了哪一条条件；是谁、在什么时候、做了什么；依据是材料里的哪一段（引用原文或命令输出）；需要谁处理就写 @名字。
+- 只在材料里有确凿依据时才写 <alert>，推测和“可能”不算；没有触发就不要写，也不要写“没有触发”。
+- 一批材料里触发了几条，就在一个 <alert> 块里逐条写。
+- <alert> 会作为一条醒目的警报公开发给所有成员和用户，{stop}。""")
     return "\n".join(lines)
 
 
@@ -688,6 +714,8 @@ def _when(t):
 def _render_activity(room, e):
     names = {m["id"]: m for m in room["members"]}
     where = f"{activity_path(room['id'])} 第 {e['aseq']} 条"
+    if e["kind"] == "alert":
+        return f"## [{_when(e['t'])}] {e.get('name', '')} 发出警报\n{e['text']}"
     if e["kind"] == "plan":
         return f"## [{_when(e['t'])}] 执行计划变动（{e.get('who', '')}）\n{e['text']}\n计划现在是：\n{e['plan']}"
     if e["kind"] == "user":
@@ -734,7 +762,8 @@ def answer_prompt(questions):
 
 
 def watch_prompt(room, me, entries, answer):
-    blocks = [_render_activity(room, e) for e in entries]
+    blocks = [_render_activity(room, e) for e in entries
+              if not (e["kind"] == "alert" and e.get("member") == me["id"])]   # its own alarm isn't news to it
     if not me.get("session"):        # new here: what was said before the full account began
         covered = {e.get("said") for e in read_activity(room["id"])}
         earlier = [_format(e) for e in read_log(room["id"]) if e["seq"] not in covered
@@ -761,6 +790,8 @@ def _format(e):
         return f"（{e['text']}）"
     if e.get("kind") == "minutes":
         return f"【{who} 的记录】\n{e['text']}"
+    if e.get("kind") == "alert":
+        return f"【{who} 的警报】\n{e['text']}"
     if e.get("kind") == "plan":
         return f"【{who} 提交的执行计划 v{e.get('version', '?')}，等待用户批准】\n{e['text']}"
     return f"【{who}{to}】\n{e['text']}"
@@ -856,6 +887,7 @@ class Discussion:
         self.beat = {}           # member id -> when it last showed a sign of life
         self.waiting = {}        # member id -> questions of its that wait for the user
         self.cut = {}            # member id -> why its turn was ended for it
+        self.paused = None       # (who, what) when a watcher's alarm stops the discussion
 
     def skip(self, mid):
         """Ends one member's turn; the discussion goes on without it."""
@@ -878,11 +910,12 @@ class Discussion:
         ids = [m["id"] for m in room["members"]]
         watchers = [m["id"] for m in room["members"] if m.get("watch")]
         to = [i for i in (to or []) if i in ids] or None
+        last = read_activity(self.rid)
+        self._asks_from = last[-1]["aseq"] if last else 0   # the user's questions from here on get answers
         if text.strip():
             self.out({"type": "said", "entry": say(self.rid, text.strip(), to)})
         if not ids:
             return "empty"
-        asked = list(dict.fromkeys([i for i in to or [] if i in watchers] + mentioned(room, text)))
         speakers = [i for i in to] if to else [i for i in ids if i not in watchers]
         speakers = [i for i in speakers if i not in watchers]
         watching = None
@@ -890,7 +923,7 @@ class Discussion:
             self._news = queue.SimpleQueue()
             watching = threading.Thread(target=self._watch, daemon=True)
             watching.start()
-            self._news.put(("asked", [(i, "用户", text.strip()) for i in asked]) if asked else "news")
+            self._news.put("news")
         try:
             return self._rounds(room, speakers, 1 if to else room["settings"]["rounds"])
         finally:
@@ -906,7 +939,7 @@ class Discussion:
             self.out({"type": "round", "n": r, "of": rounds})
             said = []
             for step in order:
-                if self.stopping:
+                if self.stopping or self.paused:
                     break
                 if len(step) == 1:
                     said.append(self.turn(step[0], r, rounds))
@@ -921,6 +954,8 @@ class Discussion:
                 said += [results.get(i) for i in step]
             if self.stopping:
                 return "stopped"
+            if self.paused:
+                return "paused"
             if "said" not in said:      # nobody added anything, or nobody could
                 break
         return "ok"
@@ -1029,12 +1064,12 @@ class Discussion:
         if status == "ok":
             set_member(self.rid, mid, seen=seen)
         entry = None
-        blocks = PLAN_BLOCK.findall(uncoded(text)) if text and not passed else []
+        found = blocks(PLAN_BLOCK, text) if text and not passed else []
         marks = done_numbers(text) if text and not passed else []
         if text and not passed:
             tools = [{"name": x["name"], "brief": agent_core.brief(x.get("input"))[:80], "error": x.get("error", False)}
                      for x in agent.parts if x["type"] == "tool"][:40]
-            shown = PLAN_BLOCK.sub("（这里提交了执行计划，见计划卡片和上方计划栏）", text) if blocks and duty(me) == "plan" else text
+            shown = PLAN_BLOCK.sub("（这里提交了执行计划，见计划卡片和上方计划栏）", text) if found and duty(me) == "plan" else text
             entry = append(self.rid, mid, shown, tools=tools, provider=me["provider"], model=agent.resolve()[0] or "")
             self.out({"type": "said", "entry": entry})
         record(self.rid, {"kind": "turn", "member": mid, "name": me["name"], "provider": me["provider"],
@@ -1043,8 +1078,8 @@ class Discussion:
                           "status": "pass" if passed else status, "detail": detail,
                           "parts": [p for p in agent.parts if p["type"] in ("text", "tool")],
                           "said": entry["seq"] if entry else None})
-        if status in ("ok", "cut") and (blocks or marks):   # after its turn, so the record keeps the order
-            self.plan_from(me, blocks, marks)
+        if status in ("ok", "cut") and (found or marks):   # after its turn, so the record keeps the order
+            self.plan_from(me, found, marks)
         if self._news:
             called = mentioned(room, text) if entry else []
             self._news.put(("asked", [(i, me["name"], text) for i in called]) if called else "news")
@@ -1078,27 +1113,59 @@ class Discussion:
 
     # ---------- watching ----------
 
+    def user_asks(self, room):
+        """What the user put to the watchers since last looked: the message that began this, and any
+        sent while it runs, from the page's other process too. [(watcher id, (who, text))]"""
+        out = []
+        watchers = [m["id"] for m in room["members"] if m.get("watch")]
+        for e in read_activity(self.rid, self._asks_from):
+            self._asks_from = e["aseq"]
+            if e["kind"] == "user":
+                for wid in dict.fromkeys([i for i in e.get("to") or [] if i in watchers] + mentioned(room, e["text"])):
+                    out.append((wid, ("用户", e["text"])))
+        return out
+
     def _watch(self):
         done = False
         while not done and not self.stopping:
-            items = [self._news.get()]
+            try:                          # a look every few seconds: a question may come in from outside
+                items = [self._news.get(timeout=ASK_EVERY)]
+            except queue.Empty:
+                items = []
             while True:                  # whatever piled up while it was writing goes in one go
                 try:
                     items.append(self._news.get_nowait())
                 except queue.Empty:
                     break
             done = None in items
+            room = get(self.rid)
             asked = {}
             for x in items:
                 if isinstance(x, tuple):
                     for wid, who, text in x[1]:
                         asked.setdefault(wid, []).append((who, text))
-            room = get(self.rid)
+            for wid, q in self.user_asks(room) if room else []:
+                asked.setdefault(wid, []).append(q)
+            if not items and not asked:
+                continue
             for m in room["members"] if room else []:
                 if m.get("watch") and not self.stopping:
-                    self.watch_turn(m["id"])                     # what happened goes in the record first
-                    if m["id"] in asked and not self.stopping:   # then whoever asked gets an answer
+                    if m["id"] in asked:        # whoever asked is waiting: the answer first, with the news in it
                         self.watch_turn(m["id"], asked[m["id"]])
+                    if not self.stopping:       # then the record, which nobody waits for
+                        self.watch_turn(m["id"])
+
+    def alarm(self, me, text, model):
+        pause = me.get("on_trigger") == "pause"
+        entry = append(self.rid, me["id"], text, kind="alert", pause=pause, provider=me["provider"], model=model)
+        add_minutes(self.rid, me["name"], "⚠️ 警报\n\n" + text)
+        record(self.rid, {"kind": "alert", "member": me["id"], "name": me["name"], "text": text, "said": entry["seq"]})
+        self.out({"type": "said", "entry": entry})
+        if pause and not self.paused and not self.stopping:
+            self.paused = (me["name"], text)
+            note = append(self.rid, me["id"], f"{me['name']} 发出警报，讨论在下一位发言前暂停。处理好后发一条消息即可继续。", kind="note")
+            self.out({"type": "said", "entry": note})
+            self.out({"type": "paused", "member": me["id"]})
 
     def watch_turn(self, mid, answer=None, retried=False):
         """answer: the questions put to it, [(who, text)]; none, and it writes the record."""
@@ -1107,9 +1174,11 @@ class Discussion:
         if not me:
             return
         entries = read_activity(self.rid, me.get("watched", 0))
-        if not entries and not answer:
-            return
         last = entries[-1]["aseq"] if entries else me.get("watched", 0)
+        if not answer and not [e for e in entries if not (e["kind"] == "alert" and e.get("member") == mid)]:
+            if entries:
+                set_member(self.rid, mid, watched=last)     # only its own alarm: nothing to look at
+            return
         if not retried:
             self.out({"type": "turn", "member": mid, "watch": not answer})   # asked, it answers like anyone
         said = []
@@ -1120,10 +1189,11 @@ class Discussion:
         agent = self._agent(me, "plan", watch_system_prompt(room, me), on_text, asks=False)
         if not answer:
             prompt = watch_prompt(room, me, entries, False)
-        elif me.get("session"):      # it has seen everything already, in its session
-            prompt = answer_prompt(answer)
-        else:                         # asked before it had a session: everything first
-            prompt = watch_prompt(room, me, read_activity(self.rid), False).rsplit("\n---\n", 1)[0] + "\n\n" + answer_prompt(answer)
+        else:   # what it hasn't seen yet comes with the question, so the answer is up to date in one go
+            news = entries if me.get("session") else read_activity(self.rid)
+            news = [e for e in news if not (e["kind"] == "alert" and e.get("member") == mid)]
+            prompt = ((watch_prompt(room, me, news, False).rsplit("\n---\n", 1)[0] + "\n\n" if news else "")
+                      + answer_prompt(answer) + "\n（上面的新动态稍后你还会单独收到一次用来写记录，这次只回答问题。）")
         status, detail = self._go(me, agent, prompt)
         if status == "no_conversation" and not retried:
             set_member(self.rid, mid, session=None)
@@ -1134,11 +1204,16 @@ class Discussion:
         if status == "ok" and is_pass(text):
             self.out({"type": "pass", "member": mid, "quiet": True})
             return
-        if text:
+        alarms = [] if answer else [a.strip() for a in blocks(ALERT_BLOCK, text) if a.strip()]
+        if alarms:     # the record keeps only the record; the alarm goes out on its own
+            text = ALERT_BLOCK.sub("", text).strip()
+        if text and not (alarms and is_pass(text)):
             entry = append(self.rid, mid, text, kind="msg" if answer else "minutes",
                            provider=me["provider"], model=agent.resolve()[0] or "")
             if not answer:
                 add_minutes(self.rid, me["name"], text)
             self.out({"type": "said", "entry": entry})
+        if alarms and (me.get("triggers") or "").strip():
+            self.alarm(me, "\n\n".join(alarms), agent.resolve()[0] or "")
         if status not in ("ok", "stopped"):
             self._failed(me, status, detail)

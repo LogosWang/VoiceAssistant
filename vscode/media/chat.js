@@ -456,6 +456,12 @@ function drawModels() {
   $("effort").innerHTML = c.efforts.map(e => `<option value="${esc(e)}">Effort ${EFFORT_NAMES[e] || esc(e)}${c.mapped[e] ? `（按${EFFORT_NAMES[c.mapped[e]]}）` : ""}</option>`).join("");
   $("effort").value = c.shown_effort || "";
 }
+// about to pick: the list is read again, so a model that just appeared is there
+let modelsAsked = 0;
+$("pickers").addEventListener("pointerenter", () => {
+  if (Date.now() - modelsAsked < 20000) return;
+  modelsAsked = Date.now(); vs.postMessage({ type: "reloadModels" });
+});
 // a new model starts from its own default effort, unless one was picked on purpose
 const pickModel = () => vs.postMessage({ type: "setModel", provider: current, model: $("model").value, effort: models[current].effort || "" });
 const pickEffort = () => vs.postMessage({ type: "setModel", provider: current, model: $("model").value, effort: $("effort").value });

@@ -292,7 +292,8 @@ def refresh_stale(only=None):
         if only and pid != only:
             continue
         # a local list costs nothing to ask for, and a model just pulled should show up now
-        age = 0 if providers.PROVIDERS[pid].get("local") else MAX_AGE
+        # so does agy's, from the account it's signed in with: a few seconds, no tokens
+        age = 0 if providers.PROVIDERS[pid].get("local") else 300 if providers.PROVIDERS[pid]["engine"] == "antigravity" else MAX_AGE
         if time.time() - (catalog.get(pid) or {}).get("fetched", 0) > age and _usable(pid):
             changed = refresh(pid) or changed
     return changed
